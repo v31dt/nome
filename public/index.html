@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nome</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header><a href="/">nome</a><label>Repository <select id="repos"></select></label></header>
+  <main>
+    <aside>
+      <h2>Changes</h2>
+      <ul id="changes"></ul>
+      <form id="create">
+        <h3>New change</h3>
+        <label>Change ID<input name="id" required maxlength="80" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="add-search"></label>
+        <label>Request<textarea name="message" required maxlength="20000" rows="4"></textarea></label>
+        <button>Discuss with Nomarch</button>
+      </form>
+    </aside>
+    <section>
+      <p id="notice" role="status"></p>
+      <div id="empty">Select a change or start a new one.</div>
+      <div id="detail" hidden>
+        <div class="title"><h1 id="title"></h1><span id="phase"></span></div>
+        <p id="checkpoint"></p>
+        <p id="failure"></p>
+        <div id="actions"></div>
+        <nav id="tabs" aria-label="Change artifacts"></nav>
+        <pre id="document" tabindex="0"></pre>
+        <form id="message">
+          <label>Message to Nomarch<textarea name="message" required maxlength="20000" rows="4"></textarea></label>
+          <button>Send message</button>
+        </form>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

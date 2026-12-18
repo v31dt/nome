@@ -1,0 +1,16 @@
+[Unit]
+Description=nome development workflow
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nome
+EnvironmentFile=%h/.config/nome/environment
+ExecStart=/usr/bin/node src/server.ts %h/.config/nome/config.json
+Restart=on-failure
+TimeoutStopSec=30
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,34 @@
+{
+  "port": 8765,
+  "stateDir": "/home/nome/.local/state/nome",
+  "timeoutMs": 900000,
+  "repositories": [
+    {
+      "id": "example",
+      "path": "/home/nome/repositories/example.git",
+      "target": "main",
+      "testImage": "localhost/example-checks:1",
+      "checks": [["node", "--test"]]
+    }
+  ],
+  "agents": {
+    "nomarch": {
+      "adapter": "pi",
+      "provider": "openai-codex",
+      "model": "CHOOSE_A_MODEL_FROM_PI",
+      "thinking": "high",
+      "image": "localhost/nome-pi:1",
+      "authDir": "/home/nome/.config/nome/nomarch"
+    },
+    "scribe": {
+      "adapter": "pi",
+      "provider": "scribe-api",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "image": "localhost/nome-pi:1",
+      "endpoint": {
+        "baseUrl": "https://api.deepinfra.com/v1/openai",
+        "apiKeyEnv": "DEEPINFRA_API_KEY"
+      }
+    }
+  }
+}

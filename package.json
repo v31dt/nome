@@ -1,0 +1,24 @@
+{
+  "name": "nome",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenSpec development workflow with Nomarch and scribe",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "demo": "node demo/run.ts",
+    "test": "node --test test/*.test.ts",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fission-ai/openspec": "2.4.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.0.2"
+  }
+}

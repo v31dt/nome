@@ -1,0 +1,255 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { parsePi, PodmanRunner } from '../src/agents.ts';
+import type { Runner } from '../src/agents.ts';
+import type { Config, Repository } from '../src/config.ts';
+import { loadConfig } from '../src/config.ts';
+import { checked } from '../src/process.ts';
+import { repoGit, refValue, targetRef } from '../src/repository.ts';
+import { Workflow } from '../src/workflow.ts';
+
+async function fixture(t: { after: (fn: () => Promise<void>) => void }) {
+  const root = await mkdtemp(join(tmpdir(), 'nome-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repositories: Repository[] = [];
+  for (const id of ['one', 'two']) {
+    const source = join(root, id);
+    await mkdir(source);
+    await checked(['git', 'init', '-b', 'main', source]);
+    await writeFile(join(source, 'hello.txt'), 'before\n');
+    await checked(['git', '-C', source, 'add', '.']);
+    await checked(['git', '-C', source, '-c', 'user.name=Fixture', '-c', 'user.email=test@localhost',
+      'commit', '-m', 'Initial content']);
+    const path = source + '.git';
+    await checked(['git', 'clone', '--bare', source, path]);
+    repositories.push({ id, path, target: 'main', testImage: 'fixture', checks: [['true']] });
+  }
+  const agent = { adapter: 'pi' as const, model: 'fixture', provider: 'fixture', image: 'fixture' };
+  const config: Config = {
+    port: 8765, stateDir: join(root, 'state'), timeoutMs: 2000, repositories,
+    openspec: resolve('node_modules/.bin/openspec'), agents: { nomarch: agent, scribe: agent },
+  };
+  return { config, root, one: repositories[0], two: repositories[1] };
+}
+
+const blueprint = {
+  message: 'Please review this change.',
+  artifacts: {
+    'proposal.md': '## Why\n\nUpdate the message.\n\n## What Changes\n\n- Update the contents of hello.txt.\n\n## Impact\n\n- hello.txt\n',
+    'design.md': '## Context\n\nThe repository has a message file.\n\n## Goals / Non-Goals\n\n- Update the message.\n\n## Decisions\n\n- Store the message in the existing file.\n',
+    'tasks.md': '## 1. Implementation\n\n- [ ] 1.1 Update hello.txt\n',
+    'specs/message/spec.md': '## ADDED Requirements\n\n### Requirement: Updated message\nThe system SHALL store the updated message in hello.txt.\n\n#### Scenario: Reading the message\n- **WHEN** hello.txt is read\n- **THEN** its contents are updated\n',
+  },
+};
+const passing = { passed: true, report: 'fixture passes' };
+
+async function waitFor(workflow: Workflow, repo: Repository, id: string, phase: string) {
+  const deadline = Date.now() + 15_000;
+  do {
+    const change = await workflow.get(repo, id);
+    if (change.state.phase === phase) return change;
+    if (change.state.phase === 'paused') throw new Error(change.state.error);
+    await sleep(20);
+  } while (Date.now() < deadline);
+  throw new Error(`Timed out waiting for ${id} to reach ${phase}`);
+}
+
+test('two repositories, approval gates, check and review corrections, and real OpenSpec archive', async t => {
+  const { config, one, two } = await fixture(t);
+  let implementations = 0;
+  let reviews = 0;
+  let checks = 0;
+  const runner: Runner = {
+    async agent(request, dir) {
+      if (request.phase === 'discuss') return blueprint;
+      if (request.phase === 'review') {
+        return ++reviews === 1 ? { verdict: 'changes', findings: 'Revise hello.txt:1' } : { verdict: 'pass', findings: 'Spec met' };
+      }
+      await writeFile(join(dir, 'hello.txt'), `updated ${++implementations}\n`);
+      return { summary: 'Updated file', completed: [1] };
+    },
+    async checks() {
+      return ++checks === 1 ? { passed: false, report: 'fixture fails' } : passing;
+    },
+  };
+  const workflow = new Workflow(config, runner);
+  await workflow.init();
+  t.after(() => workflow.shutdown());
+  const base = await refValue(one, targetRef(one));
+  await workflow.action(one, { type: 'create', id: 'update-message', message: 'Update it' });
+  await workflow.action(two, { type: 'create', id: 'update-message', message: 'Independently update it' });
+  const draft = await waitFor(workflow, one, 'update-message', 'draft');
+  await waitFor(workflow, two, 'update-message', 'draft');
+  assert.equal(implementations, 0);
+  await assert.rejects(workflow.action(one, { type: 'integrate', id: draft.state.id, expected: draft.oid }), /unavailable/);
+  await workflow.action(one, { type: 'approve', id: draft.state.id, expected: draft.oid });
+  await assert.rejects(workflow.action(one, { type: 'approve', id: draft.state.id, expected: draft.oid }), /revision/);
+  const review = await waitFor(workflow, one, draft.state.id, 'approval');
+  assert.equal(implementations, 3);
+  assert.equal(await refValue(one, targetRef(one)), base);
+  assert.equal((await workflow.get(two, draft.state.id)).state.phase, 'draft');
+  const integrated = await workflow.action(one, { type: 'integrate', id: draft.state.id, expected: review.oid });
+  assert.equal(integrated.state.phase, 'integrated');
+  assert.match(integrated.path, /changes\/archive\//);
+  assert.equal(await repoGit(one, ['show', 'main:hello.txt']), 'updated 3\n');
+  assert.match(await repoGit(one, ['show', 'main:openspec/specs/message/spec.md']), /Updated message/);
+  const detail = await workflow.detail(one, draft.state.id);
+  assert.match(detail.artifacts['review.md'], /fixture fails[\s\S]*Revise hello.txt:1[\s\S]*Human integration approval/);
+});
+
+test('rejects scribe spec changes and resumes an interrupted review without integrating stale content', async t => {
+  const { config, one, root } = await fixture(t);
+  let mode = 'protected';
+  let entered = false;
+  const runner: Runner = {
+    async agent(request, dir, signal) {
+      if (request.phase === 'discuss') return blueprint;
+      if (request.phase === 'review') {
+        if (mode === 'interrupt') {
+          entered = true;
+          await sleep(10_000, undefined, { signal });
+        }
+        return { verdict: 'pass', findings: 'Ready' };
+      }
+      if (mode === 'protected') await writeFile(join(dir, 'openspec/changes/update-message/proposal.md'), 'tampered');
+      await writeFile(join(dir, 'hello.txt'), 'updated\n');
+      return { summary: 'Updated', completed: [1] };
+    },
+    async checks() { return passing; },
+  };
+  const workflow = new Workflow(config, runner);
+  await workflow.init();
+  await workflow.action(one, { type: 'create', id: 'update-message', message: 'Update it' });
+  const draft = await waitFor(workflow, one, 'update-message', 'draft');
+  await workflow.action(one, { type: 'approve', id: draft.state.id, expected: draft.oid });
+  const paused = await waitFor(workflow, one, draft.state.id, 'paused');
+  assert.match(paused.state.error ?? '', /protected/);
+  assert.match((await workflow.detail(one, draft.state.id)).artifacts['proposal.md'], /Update the message/);
+  mode = 'interrupt';
+  await workflow.action(one, { type: 'resume', id: draft.state.id, expected: paused.oid });
+  for (let count = 0; count < 500 && !entered; count++) await sleep(10);
+  assert.ok(entered);
+  await workflow.shutdown();
+  const restarted = new Workflow(config, runner);
+  await restarted.init();
+  t.after(() => restarted.shutdown());
+  const interrupted = await restarted.get(one, draft.state.id);
+  assert.equal(interrupted.state.phase, 'paused');
+  assert.equal(interrupted.state.step, 'review');
+  mode = 'finish';
+  await restarted.action(one, { type: 'resume', id: draft.state.id, expected: interrupted.oid });
+  const approved = await waitFor(restarted, one, draft.state.id, 'approval');
+  await writeFile(join(root, 'one', 'another.txt'), 'new on target');
+  await checked(['git', '-C', join(root, 'one'), 'add', '.']);
+  await checked(['git', '-C', join(root, 'one'), '-c', 'user.name=Fixture', '-c', 'user.email=test@localhost', 'commit', '-m', 'Moved']);
+  await checked(['git', '-C', join(root, 'one'), 'push', one.path, 'main']);
+  await assert.rejects(restarted.action(one, { type: 'integrate', id: draft.state.id, expected: approved.oid }), /Target branch moved/);
+  assert.equal((await restarted.get(one, draft.state.id)).oid, approved.oid);
+});
+
+test('Pi adapter requires successful settlement and parses the final reply', () => {
+  const events = [
+    { type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '{"message":"done"}' }] } },
+    { type: 'agent_settled', aborted: false },
+  ];
+  assert.deepEqual(parsePi(events.map(event => JSON.stringify(event)).join('\n')), { message: 'done' });
+  assert.throws(() => parsePi(JSON.stringify(events[0])), /did not complete/);
+  assert.throws(() => parsePi('not JSON'), SyntaxError);
+});
+
+test('OpenAI-compatible scribe profiles use a private file and pass the key only by environment name', async t => {
+  const { config, root } = await fixture(t);
+  const configPath = join(root, 'config.json');
+  const work = join(root, 'workspace');
+  await mkdir(work);
+  const keyName = 'NOME_TEST_SCRIBE_KEY';
+  const endpoint = { baseUrl: 'https://models.example/v1', apiKeyEnv: keyName };
+  const model = 'vendor/coder';
+  config.agents.scribe = { ...config.agents.scribe, provider: 'scribe-api', model, endpoint };
+  await writeFile(configPath, JSON.stringify(config));
+  const loaded = await loadConfig(configPath);
+  const runner = new PodmanRunner(loaded);
+  const oldKey = process.env[keyName];
+  delete process.env[keyName];
+  t.after(() => {
+    if (oldKey === undefined) delete process.env[keyName];
+    else process.env[keyName] = oldKey;
+  });
+
+  const request = { role: 'scribe', phase: 'implement', change: 'fixture', prompt: 'Implement it.' } as const;
+  const signal = new AbortController().signal;
+  await assert.rejects(runner.agent(request, work, signal), new RegExp(keyName));
+  const key = 'fixture-token-value';
+  process.env[keyName] = key;
+  let profile = '';
+  runner.execute = async (_name, argv, _signal, _input, env) => {
+    const mount = argv.find(arg => arg.endsWith(':/pi-auth:rw,Z'));
+    assert.ok(mount);
+    profile = mount.split(':/pi-auth:')[0];
+    const contents = await readFile(join(profile, 'models.json'), 'utf8');
+    assert.equal(contents.includes(key), false);
+    assert.equal(argv.some(part => part.includes(key)), false);
+    assert.equal(argv[argv.indexOf(keyName) - 1], '--env');
+    assert.equal(argv[argv.indexOf('--model') + 1], model);
+    assert.equal(env?.[keyName], key);
+    const provider = JSON.parse(contents).providers['scribe-api'];
+    assert.equal(provider.api, 'openai-completions');
+    assert.equal(provider.baseUrl, endpoint.baseUrl);
+    assert.equal(provider.apiKey, '$' + keyName);
+    assert.equal(provider.models[0].id, model);
+    return { code: 1, stdout: '', stderr: '' };
+  };
+  await assert.rejects(runner.agent(request, work, signal), /exited with status 1/);
+  assert.ok(profile);
+  await assert.rejects(readFile(join(profile, 'models.json')), { code: 'ENOENT' });
+
+  config.agents.scribe.endpoint = { ...endpoint, baseUrl: 'https://user:token@models.example/v1' };
+  await writeFile(configPath, JSON.stringify(config));
+  await assert.rejects(loadConfig(configPath), /Invalid agent configuration for scribe/);
+});
+
+test('web handler serves the workspace UI and requires authenticated same-origin actions', async t => {
+  const { config } = await fixture(t);
+  const { createHandler } = await import('../src/http.ts');
+  const { Readable } = await import('node:stream');
+  const controller = new Workflow(config, {
+    async agent() { return blueprint; },
+    async checks() { return passing; },
+  });
+  const password = 'fixture-password-for-http';
+  const handler = createHandler(controller, password);
+  const authorization = 'Basic ' + Buffer.from('nome:' + password).toString('base64');
+
+  async function request(url: string, method: string, headers: Record<string, string> = {}) {
+    let status = 0;
+    let text = '';
+    const sent: Record<string, string> = {};
+    const req = Object.assign(Readable.from(['{}']), {
+      url, method, headers: { host: '127.0.0.1:8765', ...headers },
+    });
+    const res = {
+      headersSent: false,
+      setHeader(name: string, value: string) { sent[name] = value; },
+      writeHead(code: number) { status = code; this.headersSent = true; },
+      end(data?: string | Buffer) { text = data?.toString() ?? ''; },
+    };
+    await handler(req as unknown as import('node:http').IncomingMessage, res as unknown as import('node:http').ServerResponse);
+    return { status, text, sent };
+  }
+
+  assert.equal((await request('/', 'GET')).status, 401);
+  const page = await request('/', 'GET', { authorization });
+  assert.equal(page.status, 200);
+  assert.match(page.text, /Discuss with Nomarch/);
+  assert.match(page.sent['Content-Security-Policy'], /frame-ancestors 'none'/);
+  const repos = await request('/api/repos', 'GET', { authorization });
+  assert.deepEqual(JSON.parse(repos.text), [{ id: 'one', target: 'main' }, { id: 'two', target: 'main' }]);
+  assert.equal((await request('/api/repos/one', 'POST', { authorization })).status, 403);
+  assert.equal((await request('/api/repos/one', 'POST', {
+    authorization, 'x-nome-action': '1', origin: 'https://other.example',
+  })).status, 403);
+});

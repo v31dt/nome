@@ -1,0 +1,95 @@
+# nome
+
+nome runs a two-agent OpenSpec workflow on one VPS. **Nomarch** discusses requirements, writes specs, and reviews the result. **scribe** implements changes and writes tests. You approve the spec and the reviewed change. Git carries the handoff and stores the record.
+
+## Local demo
+
+Run `npm run demo` from the checkout after `npm ci --ignore-scripts`. Open the loopback URL and use the username and password printed in the terminal. Create a change with a request like “Update the greeting,” then try the spec and integration approvals.
+
+The demo uses scripted agent replies and real Git and OpenSpec operations in a disposable repository. It needs no model credentials or containers. Press Ctrl+C to stop and remove the demo repository. If port 8765 is already in use, run `NOME_DEMO_PORT=8766 npm run demo`.
+
+## VPS setup
+
+Install Node.js 22.20 or newer, Git, and rootless Podman with `slirp4netns`. Use a dedicated unprivileged user with a working rootless Podman setup. The examples below assume the source checkout is at `~/nome`.
+
+From that checkout:
+
+```sh
+npm ci --ignore-scripts
+podman build -t localhost/nome-pi:1 -f deploy/Containerfile .
+mkdir -p ~/repositories ~/.config/nome
+chmod 700 ~/.config/nome
+git clone --bare <repository-url> ~/repositories/example.git
+cp nome.config.example.json ~/.config/nome/config.json
+install -d -m 700 ~/.config/nome/nomarch
+```
+
+Edit the JSON to set absolute paths, a repository ID and target branch, a local test image, and one or more test commands as argv arrays. If a target is missing, create it in the bare clone before starting nome. Use a test image with dependencies already installed because project checks run with networking disabled. For a dependency-free Node project, pull `docker.io/library/node:22-bookworm-slim` and use that image as `testImage`. nome starts containers from local images.
+
+Sign in to Nomarch's Pi profile on the VPS and list available model IDs:
+
+```sh
+podman run --rm -it --userns=keep-id --user "$(id -u):$(id -g)" \
+  -e HOME=/tmp -v "$HOME/.config/nome/nomarch:/pi-auth:rw,Z" \
+  -e PI_CODING_AGENT_DIR=/pi-auth localhost/nome-pi:1 \
+  pi auth login openai-codex
+
+podman run --rm -it --userns=keep-id --user "$(id -u):$(id -g)" \
+  -e HOME=/tmp -v "$HOME/.config/nome/nomarch:/pi-auth:rw,Z" \
+  -e PI_CODING_AGENT_DIR=/pi-auth localhost/nome-pi:1 \
+  pi --list-models openai-codex
+```
+
+Open the Pi login link in your browser and follow its instructions for returning the authorization code or URL. Set the selected model ID in the Nomarch configuration. Pi refreshes OAuth credentials in Nomarch's private profile. Put the following variables in `~/.config/nome/environment` with mode 0600. Set a random password of at least 20 characters and the API key for scribe's endpoint. The example uses DeepInfra.
+
+```dotenv
+NOME_PASSWORD=replace-with-a-random-password
+DEEPINFRA_API_KEY=replace-with-your-key
+```
+
+Install the user service, updating the example unit if your Node binary or source path differs.
+
+```sh
+install -Dm644 deploy/nome.service ~/.config/systemd/user/nome.service
+systemctl --user daemon-reload
+systemctl --user enable --now nome.service
+journalctl --user -u nome.service
+```
+
+To keep a user service running after logout, an administrator can enable lingering for the VPS account with `loginctl enable-linger`.
+
+On your workstation, open an SSH tunnel:
+
+```sh
+ssh -N -L 8765:127.0.0.1:8765 nome@your-vps
+```
+
+Open `http://127.0.0.1:8765` and sign in as `nome` with `NOME_PASSWORD`.
+
+## Workflow and operation
+
+1. Pick a repository, create a change ID, and describe the request to Nomarch. Continue discussing until the proposal, spec, and tasks are ready.
+2. Approve the spec revision. scribe edits a disposable checkout, nome runs the configured checks on a fresh checkout, and Nomarch reviews the result. nome runs up to two correction rounds before pausing for your decision.
+3. Approve integration after you read the diff and review. nome archives the OpenSpec change and advances the local target branch in the bare repository. Publish the target branch separately when ready.
+
+A message sent after spec approval reopens discussion and requires fresh spec approval. If the target branch moves, cancel the change and open a fresh change from the updated target. Cancelled branches remain under `refs/heads/nome/`. Restarting after interruption pauses the last committed checkpoint. Use **Resume** to continue. Back up the bare repositories, including the `nome/*` branches, to retain the workflow history.
+
+The service runs one agent or check job at a time across all configured repositories. Each repository can have one active change. v1 uses OpenSpec's standard spec-driven artifacts and requires at least one spec delta. Project checks run outside agent containers and have no model credentials.
+
+## Harness adapter contract
+
+Set a role's `adapter` to `command` and supply a `command` argv array available in that role's image. The process receives one JSON object on stdin. The request includes `role`, `phase`, `change`, `prompt`, `provider`, `model`, an optional `thinking` setting, and `workspace` (`/workspace`). Return one JSON object on stdout and send diagnostics to stderr.
+
+| Phase | Result |
+| --- | --- |
+| `discuss` | `{ "message": "...", "artifacts": { "proposal.md": "..." } }` with an optional complete artifact set |
+| `implement` | `{ "summary": "...", "completed": [1] }` and edits under the workspace |
+| `review` | `{ "verdict": "pass", "findings": "..." }` using `pass` or `changes` |
+
+For scribe or another Pi-backed role, set `endpoint.baseUrl` to the base URL for an OpenAI Chat Completions-compatible provider and `endpoint.apiKeyEnv` to the name of its key environment variable. Set `provider` to a custom ID, such as `scribe-api`, and `model` to the provider's exact model ID. Don't append `/chat/completions` to the base URL. Set `endpoint.contextWindow` and `endpoint.maxTokens` if the model needs limits different from the defaults of 128,000 context tokens and up to 8,192 output tokens. Agent containers need a route to the endpoint.
+
+For a Pi provider that needs OAuth, use the role's private `authDir`. Built-in API-key profiles such as `deepseek` can use `env: ["DEEPSEEK_API_KEY"]`. The endpoint setup creates a disposable Pi profile and reads its key from the environment, so configure it without `authDir`.
+
+## Verification
+
+Run `npm test` to exercise the Git workflow against two disposable repositories and the real OpenSpec CLI. The test runner substitutes deterministic agent and check responses. Smoke-test real model credentials and Podman on the deployment host.
