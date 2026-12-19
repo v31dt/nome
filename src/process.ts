@@ -7,16 +7,19 @@ type RunOptions = {
   signal?: AbortSignal;
   timeout?: number;
   maxOutput?: number;
+  killGraceMs?: number;
+  onStdoutLine?: (line: string) => void;
 };
 
 export async function run(argv: string[], options: RunOptions = {}) {
-  const { cwd, env, input, signal, timeout = 120_000, maxOutput = 8 * 1024 * 1024 } = options;
+  const { cwd, env, input, signal, timeout = 120_000, maxOutput = 8 * 1024 * 1024, killGraceMs = 2500, onStdoutLine } = options;
   return new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), {
       cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true,
     });
     let stdout = '';
     let stderr = '';
+    let lineStart = 0;
     let failure: Error | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const stop = (error: Error) => {
@@ -27,11 +30,11 @@ export async function run(argv: string[], options: RunOptions = {}) {
         try { process.kill(-child.pid!, sig); } catch { /* Already exited. */ }
       };
       kill('SIGTERM');
-      killTimer = setTimeout(() => kill('SIGKILL'), 2500);
+      killTimer = setTimeout(() => kill('SIGKILL'), killGraceMs);
       killTimer.unref();
     };
     const abort = () => stop(new Error('Run cancelled'));
-    const timer = setTimeout(() => stop(new Error('Run timed out')), timeout);
+    const timer = timeout === 0 ? undefined : setTimeout(() => stop(new Error('Run timed out')), timeout);
     const cleanup = () => {
       clearTimeout(timer);
       clearTimeout(killTimer);
@@ -44,6 +47,15 @@ export async function run(argv: string[], options: RunOptions = {}) {
     child.stdout.setEncoding('utf8').on('data', chunk => {
       stdout += chunk;
       if (stdout.length + stderr.length > maxOutput) stop(new Error('Process output limit exceeded'));
+      if (onStdoutLine && !failure) {
+        try {
+          for (let end; (end = stdout.indexOf('\n', lineStart)) !== -1; lineStart = end + 1) {
+            onStdoutLine(stdout.slice(lineStart, end));
+          }
+        } catch (error) {
+          stop(error as Error);
+        }
+      }
     });
     child.stderr.setEncoding('utf8').on('data', chunk => {
       stderr += chunk;

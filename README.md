@@ -16,7 +16,7 @@ From that checkout:
 
 ```sh
 npm ci --ignore-scripts
-podman build -t localhost/nome-pi:1 -f deploy/Containerfile .
+podman build -t localhost/nome-pi:1 -t localhost/nome-pi:2 -f deploy/Containerfile .
 mkdir -p ~/repositories ~/.config/nome
 chmod 700 ~/.config/nome
 git clone --bare <repository-url> ~/repositories/example.git

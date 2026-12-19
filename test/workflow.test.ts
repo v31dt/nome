@@ -10,6 +10,7 @@ import type { Config, Repository } from '../src/config.ts';
 import { loadConfig } from '../src/config.ts';
 import { checked } from '../src/process.ts';
 import { repoGit, refValue, targetRef } from '../src/repository.ts';
+import { completeTranscript, markScribeWorkspaceReady, openScribeSession, pruneScribeSessions, retireScribeSession } from '../src/scribe-session.ts';
 import { Workflow } from '../src/workflow.ts';
 
 async function fixture(t: { after: (fn: () => Promise<void>) => void }) {
@@ -68,6 +69,10 @@ test('two repositories, approval gates, check and review corrections, and real O
       if (request.phase === 'discuss') return blueprint;
       if (request.phase === 'review') {
         return ++reviews === 1 ? { verdict: 'changes', findings: 'Revise hello.txt:1' } : { verdict: 'pass', findings: 'Spec met' };
+      }
+      if (implementations > 0) {
+        assert.match(request.prompt, implementations === 1 ? /fixture fails/ : /Revise hello.txt:1/);
+        assert.equal(await readFile(join(dir, 'hello.txt'), 'utf8'), `updated ${implementations}\n`);
       }
       await writeFile(join(dir, 'hello.txt'), `updated ${++implementations}\n`);
       return { summary: 'Updated file', completed: [1] };
@@ -149,6 +154,110 @@ test('rejects scribe spec changes and resumes an interrupted review without inte
   await checked(['git', '-C', join(root, 'one'), 'push', one.path, 'main']);
   await assert.rejects(restarted.action(one, { type: 'integrate', id: draft.state.id, expected: approved.oid }), /Target branch moved/);
   assert.equal((await restarted.get(one, draft.state.id)).oid, approved.oid);
+});
+
+test('an npm setup failure pauses verification without consuming a correction', async t => {
+  const { config, one } = await fixture(t);
+  one.setup = 'npm-ci';
+  let workers = 0;
+  let checks = 0;
+  const runner: Runner = {
+    async agent(request, dir) {
+      if (request.phase === 'discuss') return blueprint;
+      if (request.phase === 'review') return { verdict: 'pass', findings: 'Verified' };
+      await writeFile(join(dir, 'hello.txt'), `updated ${++workers}\n`);
+      return { summary: 'Updated file', completed: [1] };
+    },
+    async checks() {
+      if (++checks === 1) return { passed: false, report: 'lint failed' };
+      if (checks === 2) throw new Error('Dependency setup failed');
+      return passing;
+    },
+  };
+  const workflow = new Workflow(config, runner);
+  await workflow.init();
+  t.after(() => workflow.shutdown());
+  const id = 'update-message';
+  await workflow.action(one, { type: 'create', id, message: 'Update it' });
+  const draft = await waitFor(workflow, one, id, 'draft');
+  await workflow.action(one, { type: 'approve', id, expected: draft.oid });
+  const paused = await waitFor(workflow, one, id, 'paused');
+  assert.equal(paused.state.step, 'test');
+  assert.equal(paused.state.corrections, 1);
+  await workflow.action(one, { type: 'resume', id, expected: paused.oid });
+  const approval = await waitFor(workflow, one, id, 'approval');
+  assert.equal(approval.state.corrections, 1);
+  assert.equal(workers, 2);
+});
+
+test('Stop saves partial source and resume starts from that revision', async t => {
+  const { config, one } = await fixture(t);
+  let edits = 0;
+  let started!: () => void;
+  const editing = new Promise<void>(resolve => { started = resolve; });
+  const runner: Runner = {
+    async agent(request, dir, signal) {
+      if (request.phase === 'discuss') return blueprint;
+      if (request.phase === 'review') return { verdict: 'pass', findings: 'Verified' };
+      if (++edits === 1) {
+        await writeFile(join(dir, 'hello.txt'), 'partial\n');
+        await markScribeWorkspaceReady(config.stateDir, request.session!);
+        started();
+        await sleep(10_000, undefined, { signal });
+      }
+      assert.equal(await readFile(join(dir, 'hello.txt'), 'utf8'), 'partial\n');
+      assert.match(request.prompt, /unfinished edits/);
+      return { summary: 'Finished', completed: [1] };
+    },
+    async checks() { return passing; },
+  };
+  const workflow = new Workflow(config, runner);
+  await workflow.init();
+  t.after(() => workflow.shutdown());
+  const id = 'update-message';
+  await workflow.action(one, { type: 'create', id, message: 'Update it' });
+  const draft = await waitFor(workflow, one, id, 'draft');
+  await workflow.action(one, { type: 'approve', id, expected: draft.oid });
+  await editing;
+  const paused = await workflow.pause(one, id);
+  assert.equal(paused.state.phase, 'paused');
+  assert.equal(paused.state.partialWork, true);
+  assert.equal(await repoGit(one, ['show', `${paused.oid}:hello.txt`]), 'partial\n');
+  assert.match((await workflow.detail(one, id)).artifacts['tasks.md'], /\[ \]/);
+  await workflow.action(one, { type: 'resume', id, expected: paused.oid });
+  await waitFor(workflow, one, id, 'approval');
+});
+
+test('Scribe remembers complete tool exchanges and keeps provider sessions separate', async t => {
+  const { config } = await fixture(t);
+  const scope = 'approved-change';
+  const attempt = '00000000-0000-0000-0000-000000000001';
+  const first = await openScribeSession(config.stateDir, { scope, attempt }, 'provider-one');
+  const message = (role: string, value: object = {}) => ({ type: 'message', message: { role, ...value } });
+  const entries = [
+    { type: 'session', cwd: first.cwd },
+    message('user'),
+    message('assistant', { content: [{ type: 'toolCall', id: 'checked' }] }),
+    message('toolResult', { toolCallId: 'checked' }),
+    message('assistant', { content: [{ type: 'toolCall', id: 'interrupted' }] }),
+  ];
+  const transcript = (length: number) => entries.slice(0, length).map(entry => JSON.stringify(entry)).join('\n') + '\n';
+  assert.equal(completeTranscript(transcript(5) + '{', first.cwd), transcript(4));
+  await writeFile(first.file, transcript(5) + '{');
+  await first.close();
+  const second = await openScribeSession(config.stateDir, {
+    scope, previous: attempt, attempt: '00000000-0000-0000-0000-000000000002',
+  }, 'provider-two');
+  assert.equal(second.resumed, false);
+  await second.close();
+  await retireScribeSession(config.stateDir, scope);
+  const closed = await openScribeSession(config.stateDir, {
+    scope, previous: attempt, attempt: '00000000-0000-0000-0000-000000000003',
+  }, 'provider-one');
+  assert.equal(closed.resumed, false);
+  await closed.close();
+  await pruneScribeSessions(config.stateDir, Date.now() + 8 * 86400_000);
+  await assert.rejects(readFile(first.cwd), { code: 'ENOENT' });
 });
 
 test('Pi adapter requires successful settlement and parses the final reply', () => {

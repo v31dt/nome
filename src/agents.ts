@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { npmInstall, podmanEnvironment, prepareDependencies } from './npm-setup.ts';
 import { checked, run } from './process.ts';
+import type { ScribeSession } from './scribe-session.ts';
 import type { Config, Repository, Role } from './config.ts';
 
 export type AgentRequest = {
@@ -9,20 +11,22 @@ export type AgentRequest = {
   phase: 'discuss' | 'implement' | 'review';
   prompt: string;
   change: string;
+  cacheScope?: string;
+  session?: ScribeSession;
 };
 
 export interface Runner {
   agent(request: AgentRequest, dir: string, signal: AbortSignal): Promise<unknown>;
-  checks(repo: Repository, dir: string, signal: AbortSignal): Promise<{ passed: boolean; report: string }>;
+  checks(repo: Repository, dir: string, signal: AbortSignal, progress?: (activity: string) => void): Promise<{ passed: boolean; report: string }>;
 }
 
-const instructions = {
+export const instructions = {
   discuss: 'Return one JSON object with message (string), and optionally artifacts (object mapping relative filename to complete Markdown). Only proposal.md, design.md, tasks.md and specs/<capability>/spec.md are accepted. Use standard OpenSpec spec-driven formatting with numbered Markdown task checkboxes, ADDED/MODIFIED/REMOVED Requirements headings and #### Scenario headings. Include at least one spec delta. Always return the complete set of artifacts when proposing a plan. Ask questions when needed.',
   implement: 'Make the requested code and test edits. Return one JSON object with summary (string) and completed (array of one-based checkbox positions in tasks.md). Read the current spec and latest review/test feedback. Leave OpenSpec files untouched. nome runs the configured project checks after this attempt.',
   review: 'Review the provided diff and candidate files against the approved OpenSpec artifacts and check evidence. Return one JSON object with verdict ("pass" or "changes"), and findings (string with actionable file and line references when appropriate).',
 };
 
-const container = (name: string, label: string, dir: string, image: string, readOnly: boolean, network: boolean, extra: string[]) => [
+export const container = (name: string, label: string, dir: string, image: string, readOnly: boolean, network: boolean, extra: string[]) => [
   'podman', 'run', '--rm', '--name', name, '--label', label, '--pull=never', '-i', '--userns=keep-id',
   '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=256',
   '--memory=2g', '--cpus=2', '--http-proxy=false', '--read-only', '--tmpfs', '/tmp:rw,nosuid,nodev',
@@ -132,17 +136,49 @@ export class PodmanRunner implements Runner {
     }
   }
 
-  async checks(repo: Repository, dir: string, signal: AbortSignal) {
+  prepareNpm(dir: string, image: string, signal: AbortSignal, progress?: (activity: string) => void, cacheScope?: string) {
+    return prepareDependencies({
+      dir, image, stateDir: this.config.stateDir, signal, progress, cacheScope,
+      install: async (root, imageId) => {
+        const name = 'nome-setup-' + randomUUID();
+        const result = await this.execute(name, [
+          ...container(name, this.label, root, imageId, false, true, []), ...npmInstall,
+        ], signal, undefined, podmanEnvironment());
+        if (result.code !== 0) throw new Error('npm ci exited ' + result.code + ': ' + excerpt(result.stderr || result.stdout, 1500));
+      },
+    }).catch(error => {
+      throw new Error('Dependency setup failed: ' + excerpt((error as Error).message, 1800));
+    });
+  }
+
+  async checks(repo: Repository, dir: string, signal: AbortSignal, progress?: (activity: string) => void) {
     let passed = true;
     const reports: string[] = [];
-    for (const command of repo.checks) {
-      const name = `nome-check-${randomUUID()}`;
-      const result = await this.execute(name, [
-        ...container(name, this.label, dir, repo.testImage, false, false, []), ...command,
-      ], signal);
-      passed &&= result.code === 0;
-      reports.push(`${JSON.stringify(command)} → exit ${result.code}\n${(result.stdout + result.stderr).slice(-8000)}`);
+    const prepared = repo.setup === 'npm-ci' ? await this.prepareNpm(dir, repo.testImage, signal, progress) : undefined;
+    try {
+      for (const [index, command] of repo.checks.entries()) {
+        progress?.(`Verifying candidate · ${index + 1} of ${repo.checks.length} · ${command[0]}`);
+        const name = `nome-check-${randomUUID()}`;
+        const result = await this.execute(name, [
+          ...container(name, this.label, dir, prepared?.imageId ?? repo.testImage, false, false, prepared?.flags ?? []), ...command,
+        ], signal, undefined, podmanEnvironment());
+        if (result.code === 125) throw new Error('Could not start independent check: ' + excerpt(result.stderr, 1200));
+        passed &&= result.code === 0;
+        reports.push(`${JSON.stringify(command)} → exit ${result.code}\n${excerpt(result.stdout + '\n' + result.stderr, 8000)}`);
+      }
+      return { passed, report: reports.join('\n\n') };
+    } finally {
+      await prepared?.close();
     }
-    return { passed, report: reports.join('\n\n') };
   }
+}
+
+export function excerpt(output: string, limit: number) {
+  const clean = output.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/Bearer\s+\S+|https?:\/\/[^/\s@]+@|(?:api[_-]?key|token|password)\s*[:=]\s*[^\s]+/gi, '[redacted]');
+  if (clean.length <= limit) return clean;
+  const errors = clean.split('\n').filter(line => /\berror\b|\bFAIL\b|\bTS\d+\b/i.test(line))
+    .slice(0, 30).map(line => line.slice(0, 500)).join('\n');
+  const head = errors || clean.slice(0, Math.floor(limit / 2));
+  return head.slice(0, Math.floor(limit / 2)) + '\n…\n' + clean.slice(-Math.floor(limit / 2) + 3);
 }

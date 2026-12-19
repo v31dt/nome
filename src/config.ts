@@ -19,7 +19,7 @@ export type AgentConfig = {
   env?: string[];
   command?: string[];
 };
-export type Repository = { id: string; path: string; target: string; testImage: string; checks: string[][] };
+export type Repository = { id: string; path: string; target: string; testImage: string; checks: string[][]; setup?: "npm-ci" };
 export type Config = {
   port: number;
   stateDir: string;

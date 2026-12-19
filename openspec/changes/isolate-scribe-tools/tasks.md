@@ -1,0 +1,4 @@
+- [x] Connect the Alexandria worker client to the selected Pi model with host tools and project extensions disabled.
+- [x] Route file operations and shell commands through a single rootless container with a disposable checkout, resource limits and cleanup on cancellation.
+- [x] Surface command results and independently verify the candidate in a fresh check container.
+- [x] Test the Pi Web delegation with a fixture credential and confirm project commands cannot read it or alter the original checkout.
