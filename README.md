@@ -2,6 +2,49 @@
 
 nome runs a two-agent OpenSpec workflow on one VPS. **Nomarch** discusses requirements, writes specs, and reviews the result. **scribe** implements changes and writes tests. You approve the spec and the reviewed change. Git carries the handoff and stores the record.
 
+## Install as a Pi plugin
+
+Nome includes a Pi package manifest. Its `pi.extensions` entry registers `./extensions/nome.ts`, so Pi discovers the Nome command, `git` tool, and Nome workflow tool when it loads the package.
+
+Install the checkout into your Pi profile from the directory that contains `nome`:
+
+```sh
+npm --prefix nome ci --ignore-scripts
+pi install ./nome
+```
+
+For a one-off session without installing it into the profile, run `pi -e ./nome`. From inside the Nome checkout, use `pi install .` or `pi -e .`. Pi reads the package manifest and loads the extension automatically; you do not need to pass `-e extensions/nome.ts` separately.
+
+### Runtime dependencies
+
+- Node.js 22.20 or newer and npm (for installation and the OpenSpec CLI).
+- Git on `PATH`.
+- Rootless Podman with `slirp4netns` for Scribe and project checks.
+- Pi with an authenticated model provider. Pi supplies `@earendil-works/pi-coding-agent` and `typebox`, which Nome declares as optional peer dependencies. `typebox` is also a local development dependency for tests and type checking.
+- OpenSpec, installed by `npm ci --ignore-scripts` as `@fission-ai/openspec` and invoked from `node_modules/.bin/openspec`.
+
+Build the local images from the checkout. `localhost/nome-pi:1` is the default Scribe image. `localhost/nome-pi:2` is the default for inferred Node checks and `npm-ci` setups; Nome downloads locked dependencies for projects using `npm-ci` setup and runs checks with networking disabled. Projects with other setup requirements can use a prepared image.
+
+```sh
+podman build -t localhost/nome-pi:1 -t localhost/nome-pi:2 -f deploy/Containerfile .
+```
+
+The Nome extension resolves the engine and integrations from the package root by default. Set `NOME_SOURCE` only to use a different Nome checkout.
+
+### Environment and state
+
+Nome prefers `NOME_*` variables and still accepts the older `ALEXANDRIA_NOME_*` names:
+
+| Variable | Legacy fallback | Purpose |
+| --- | --- | --- |
+| `NOME_SOURCE` | `ALEXANDRIA_NOME_SOURCE` | Nome engine checkout. Defaults to the package root. |
+| `NOME_STATE` | `ALEXANDRIA_NOME_STATE` | Private state directory. Defaults to `${XDG_STATE_HOME:-~/.local/state}/alexandria/nome`. |
+| `NOME_SCRIBE_TIMEOUT_MS` | `ALEXANDRIA_NOME_SCRIBE_TIMEOUT_MS` | Scribe timeout in milliseconds, from `0` to one day. |
+
+Nome reuses an existing `~/.local/state/alexandria/nome/` directory when the new default directory is absent. Saved sessions keep the `alexandria:nome` custom session marker, so Pi can reopen chats that were started with the earlier Alexandria bridge. Existing `.pi/nome.json` projects and the older draft, approve, and integrate actions continue to work.
+
+Nome activates in a folder through `/nome`, a trusted `.pi/nome.json`, or a saved Nome session marker. Research-specific folder checks belong to Alexandria; Nome does not require the chat to be outside an Alexandria investigation folder.
+
 ## Local demo
 
 Run `npm run demo` from the checkout after `npm ci --ignore-scripts`. Open the loopback URL and use the username and password printed in the terminal. Create a change with a request like “Update the greeting,” then try the spec and integration approvals.
@@ -92,4 +135,4 @@ For a Pi provider that needs OAuth, use the role's private `authDir`. Built-in A
 
 ## Verification
 
-Run `npm test` to exercise the Git workflow against two disposable repositories and the real OpenSpec CLI. The test runner substitutes deterministic agent and check responses. Smoke-test real model credentials and Podman on the deployment host.
+Run `npm test` to exercise the Git workflow against two disposable repositories and the real OpenSpec CLI, plus the moved Nome Pi plugin tests in `test/nome-config.test.mjs`. The plugin tests use disposable Git repositories and scripted Pi and Podman shims; the full handoff and draft cases run when `node_modules/.bin/openspec` is installed. The test runner substitutes deterministic agent and check responses. Smoke-test real model credentials and Podman on the deployment host.

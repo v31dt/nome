@@ -5,20 +5,41 @@
   "description": "OpenSpec development workflow with Nomarch and scribe",
   "type": "module",
   "license": "MIT",
+  "keywords": [
+    "pi-package"
+  ],
   "engines": {
     "node": ">=22.20.0"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/nome.ts"
+    ]
   },
   "scripts": {
     "start": "node src/server.ts",
     "demo": "node demo/run.ts",
-    "test": "node --test test/*.test.ts",
+    "test": "node --test test/*.test.ts test/*.test.mjs",
     "check": "tsc --noEmit"
   },
   "dependencies": {
     "@fission-ai/openspec": "2.4.1"
   },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/node": "^22.20.8",
+    "typebox": "1.4.7",
     "typescript": "^7.0.2"
   }
 }
