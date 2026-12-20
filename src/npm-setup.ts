@@ -38,11 +38,15 @@ export function validateNpmInputs(manifest: string, lockfile: string) {
   if (pkg.workspaces || ![2, 3].includes(lock.lockfileVersion) || !lock.packages?.['']) {
     throw new Error('npm setup requires a root npm lockfile (version 2 or 3) without workspaces');
   }
-  for (const [path, entry] of Object.entries(lock.packages) as [string, { resolved?: string; integrity?: string; link?: boolean }][]) {
+  for (const [path, entry] of Object.entries(lock.packages) as [string, { resolved?: string; integrity?: string; link?: boolean; inBundle?: boolean }][]) {
     if (!path) continue;
+    // Bundled children inherit integrity from the enclosing package archive.
+    const parent = path.lastIndexOf('/node_modules/');
+    const bundled = entry.inBundle === true && parent > 0 && Object.hasOwn(lock.packages, path.slice(0, parent)) &&
+      entry.resolved === undefined && entry.integrity === undefined;
     if (!/^(?:node_modules\/(?:@[\w.-]+\/)?[\w.-]+\/)*node_modules\/(?:@[\w.-]+\/)?[\w.-]+$/.test(path) ||
         path.split('/').some(part => part === '.' || part === '..') || entry.link ||
-        !entry.integrity || !entry.resolved || !/^https:\/\/registry\.npmjs\.org\/[\w@.%/-]+\.tgz$/.test(entry.resolved)) {
+        (!bundled && (!entry.integrity || !entry.resolved || !/^https:\/\/registry\.npmjs\.org\/[\w@.%/-]+\.tgz$/.test(entry.resolved)))) {
       throw new Error('npm setup supports locked packages with integrity hashes from registry.npmjs.org');
     }
   }

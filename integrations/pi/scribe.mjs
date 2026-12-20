@@ -1,6 +1,6 @@
 import { appendFileSync, createReadStream, renameSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,7 @@ import { commandActivity } from './activity.mjs';
 export async function runScribe({ config, request, directory, api, compat, setup, scribeTimeoutMs = config.timeoutMs }, signal) {
   const agent = config.agents.scribe;
   const { endpoint } = agent;
+  const thinking = agent.thinking ?? 'high';
   const key = process.env[endpoint.apiKeyEnv];
   if (!key) throw new Error('Missing selected provider credential');
   const { PATH, HOME, XDG_RUNTIME_DIR } = process.env;
@@ -34,7 +35,7 @@ export async function runScribe({ config, request, directory, api, compat, setup
   let conversation;
 
   function report(activity, detail = {}) {
-    const event = { change: request.change, attempt: id, startedAt, time: Date.now(), activity, completed, failed, ...detail };
+    const event = { change: request.change, thinking, attempt: id, startedAt, time: Date.now(), activity, completed, failed, ...detail };
     try {
       // Progress is best effort. A dashboard or diagnostics failure must not stop implementation.
       writeFileSync(progress + '.' + id, JSON.stringify(event), { mode: 0o600 });
@@ -49,7 +50,15 @@ export async function runScribe({ config, request, directory, api, compat, setup
     await mkdir(logs, { recursive: true, mode: 0o700 });
     await writeFile(trace, '', { flag: 'wx', mode: 0o600 });
     report(stage, { model: agent.model, timeoutMs: scribeTimeoutMs });
-    const model = { id: agent.model, name: agent.model, contextWindow: endpoint.contextWindow, maxTokens: endpoint.maxTokens, compat };
+    const model = {
+      id: agent.model, name: agent.model, reasoning: thinking !== 'off',
+      contextWindow: endpoint.contextWindow, maxTokens: endpoint.maxTokens, compat,
+    };
+    if (agent.provider === 'deepinfra' && agent.model === 'deepseek-ai/DeepSeek-V4.1-Flash-1214') {
+      // Pi clamps extended levels to high unless the profile declares them.
+      model.reasoning = true;
+      model.thinkingLevelMap = { off: 'none', minimal: 'low', xhigh: 'max' };
+    }
     await writeFile(join(client, 'models.json'), JSON.stringify({ providers: { [agent.provider]: {
       baseUrl: endpoint.baseUrl, api: api || 'openai-completions', apiKey: '$NOME_SCRIBE_API_KEY', models: [model],
     } } }), { mode: 0o600 });
@@ -60,6 +69,15 @@ export async function runScribe({ config, request, directory, api, compat, setup
     }
     stage = 'Starting Scribe container';
     const flags = ['--detach', ...(prepared?.flags ?? [])];
+    const references = join(config.stateDir, 'references');
+    const names = await readdir(references).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    if (names.length) {
+      flags.push('--volume', references + ':/references:ro,Z');
+      request = { ...request, prompt: request.prompt + '\nRead-only source snapshots: ' + names.map(name => '/references/' + name).join(', ') };
+    }
     if (scribeTimeoutMs > 0) flags.push('--timeout', String(Math.ceil(scribeTimeoutMs / 1000) + 30));
     await checked([...container(name, podman.label, directory, prepared?.imageId ?? agent.image, false, false, flags),
       'sleep', 'infinity'], { env: runtime, signal });
@@ -115,7 +133,7 @@ export async function runScribe({ config, request, directory, api, compat, setup
       : '';
     const result = await run(['pi', '--mode', 'json', ...sessionArgs, '--no-builtin-tools', '--tools', 'workspace_shell',
       '--no-extensions', '-e', extension, '--no-mcp', '--no-skills', '--no-context-files', '--no-prompt-templates',
-      '--no-approve', '--provider', agent.provider, '--model', agent.model, '--thinking', agent.thinking ?? 'off'], {
+      '--no-approve', '--provider', agent.provider, '--model', agent.model, '--thinking', thinking], {
       cwd: conversation?.cwd ?? client, signal, timeout: scribeTimeoutMs, onStdoutLine, input: [instructions.implement, tooling, continuity, request.prompt].join('\n\n'),
       env: { PATH, HOME: client, PI_CODING_AGENT_DIR: client, PI_OFFLINE: '1', XDG_RUNTIME_DIR,
         NOME_CONTAINER: name, NOME_PODMAN_HOME: HOME, NOME_TRACE: trace, NOME_SCRIBE_API_KEY: key },

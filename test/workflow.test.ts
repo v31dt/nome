@@ -22,6 +22,7 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }) {
     await mkdir(source);
     await checked(['git', 'init', '-b', 'main', source]);
     await writeFile(join(source, 'hello.txt'), 'before\n');
+    await writeFile(join(source, 'package.json'), '{}');
     await checked(['git', '-C', source, 'add', '.']);
     await checked(['git', '-C', source, '-c', 'user.name=Fixture', '-c', 'user.email=test@localhost',
       'commit', '-m', 'Initial content']);
@@ -361,4 +362,38 @@ test('web handler serves the workspace UI and requires authenticated same-origin
   assert.equal((await request('/api/repos/one', 'POST', {
     authorization, 'x-nome-action': '1', origin: 'https://other.example',
   })).status, 403);
+});
+
+test('npm script changes reach tests and paused findings reach Scribe before retrying', async t => {
+  const { config, one } = await fixture(t);
+  one.setup = 'npm-ci';
+  let workers = 0;
+  let checks = 0;
+  const workflow = new Workflow(config, {
+    async agent(request, dir) {
+      if (request.phase === 'discuss') return blueprint;
+      if (request.phase === 'review') return { verdict: 'pass', findings: 'Verified' };
+      if (++workers === 2) assert.match(request.prompt, /Correct the database test/);
+      const pkg = workers === 1 ? { scripts: { shortcut: 'node example.js' } } : { dependencies: { changed: '1' } };
+      await writeFile(join(dir, 'package.json'), JSON.stringify(pkg));
+      return { summary: 'Updated manifest', completed: [1] };
+    },
+    async checks() {
+      checks++;
+      throw new Error('Verification unavailable');
+    },
+  });
+  await workflow.init();
+  t.after(() => workflow.shutdown());
+  const id = 'update-scripts';
+  await workflow.action(one, { type: 'create', id, message: 'Add a shortcut' });
+  const draft = await waitFor(workflow, one, id, 'draft');
+  await workflow.action(one, { type: 'approve', id, expected: draft.oid });
+  const paused = await waitFor(workflow, one, id, 'paused');
+  assert.equal(paused.state.error, 'Verification unavailable');
+  await workflow.action(one, { type: 'resume', id, expected: paused.oid, message: 'Correct the database test' });
+  const blocked = await waitFor(workflow, one, id, 'paused');
+  assert.match(blocked.state.error ?? '', /npm install inputs changed/);
+  assert.equal(workers, 2);
+  assert.equal(checks, 1);
 });

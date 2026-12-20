@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -8,6 +9,19 @@ import { dependencyCache, npmInputs, pruneDependencyCache } from './npm-setup.ts
 import { pruneScribeSessions, releaseScribeAttempt, retireScribeSession, savedSession, scribeWorkspaceMarker } from './scribe-session.ts';
 import { checked } from './process.ts';
 import { Checkout, changePath, changeRef, integrate, targetRef, refValue, repoGit, updateChange, verifyRepo } from './repository.ts';
+
+async function npmInputsChanged(co: Checkout, approved: string, revision?: string) {
+  const range = revision ? [approved, revision] : ['--cached', approved];
+  const changed = (await co.git(['diff', '--no-renames', '--name-only', ...range, '--', ...npmInputs])).trim();
+  if (changed !== 'package.json') return Boolean(changed);
+  const manifest = async (ref: string) => {
+    const pkg = JSON.parse(await co.git(['show', ref + ':package.json']));
+    // Both setup paths use npm ci --ignore-scripts. Checks still run the candidate scripts offline.
+    delete pkg.scripts;
+    return pkg;
+  };
+  return !isDeepStrictEqual(await manifest(approved), await manifest(revision ?? ''));
+}
 
 type Step = 'discuss' | 'implement' | 'test' | 'review';
 type Phase = 'draft' | 'queued' | 'running' | 'paused' | 'approval' | 'integrated' | 'cancelled';
@@ -260,6 +274,11 @@ export class Workflow {
         next = { ...state, phase: 'queued', step: 'implement', approved: change.oid, corrections: 0 };
       } else if (action.type === 'resume' && state.phase === 'paused' && state.step) {
         next = { ...state, phase: 'queued', corrections: state.infrastructureFailure ? state.corrections : 0, infrastructureFailure: undefined, error: undefined };
+        if (action.message && state.approved && state.step !== 'discuss') {
+          const feedback = message();
+          next.step = 'implement';
+          edit = co => this.record(co, `${change.path}/review.md`, `Nomarch at ${change.oid.slice(0, 12)}`, feedback);
+        }
       } else {
         throw new WorkflowError('Action is unavailable in this phase');
       }
@@ -325,7 +344,7 @@ export class Workflow {
           }
           if (!state.approved) throw new Error('Missing spec approval');
           if (repo.setup === 'npm-ci' && (step === 'implement' || step === 'test')) {
-            const changed = await co.git(['diff', '--name-only', state.approved, current.oid, '--', ...npmInputs]);
+            const changed = await npmInputsChanged(co, state.approved, current.oid);
             if (changed) throw new Error('npm install inputs changed. Review the dependency changes and approve a revised plan before downloading.');
           }
           if (step === 'implement') {
@@ -360,7 +379,7 @@ export class Workflow {
               let changed;
               try {
                 changed = (await this.stageCandidate(co)).length > 0;
-                if (repo.setup === 'npm-ci' && (await co.git(['diff', '--cached', '--name-only', '--', ...npmInputs])).trim()) {
+                if (repo.setup === 'npm-ci' && await npmInputsChanged(co, state.approved)) {
                   throw new Error('Partial work changed npm install inputs');
                 }
               } catch {
