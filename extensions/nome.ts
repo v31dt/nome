@@ -18,7 +18,7 @@ import {
 } from "./nome-project.ts";
 
 const inspection = ["read", "find", "ls", "grep"];
-const allowed = new Set([...inspection, "bash", "git", "nome"]);
+const allowed = new Set([...inspection, "bash", "git", "nome", "edit", "write"]);
 const nome = resolve(process.env.NOME_SOURCE || process.env.ALEXANDRIA_NOME_SOURCE || fileURLToPath(new URL("..", import.meta.url)));
 const worker = fileURLToPath(new URL("../scripts/nome-scribe.mjs", import.meta.url));
 const sessionEntry = "alexandria:nome";
@@ -403,14 +403,15 @@ export function registerNome(pi: ExtensionAPI) {
   });
   pi.on("tool_call", event => {
     if (active && !allowed.has(event.toolName)) {
-      return { block: true, reason: "Use inspection tools or Bash for planning, and Nome to delegate implementation." };
+      return { block: true, reason: "This tool is unavailable in Nome mode. Use the enabled tools for the agreed task." };
     }
   });
   pi.on("before_agent_start", event => {
     if (!active) return;
     applyTools();
     const instructions = "You are Nomarch. Plan with the user in this chat and ask questions needed to agree on the work. Requests to read, inspect, research, or plan are planning only, even when the user says go ahead and plan. Reply in chat with the plan. Call delegate only after the user clearly asks to implement the agreed scope. " +
-      "For an implementation request, use nome delegate with a change id, the plan summary, and complete OpenSpec proposal.md, design.md, " +
+      "Make small, well-scoped changes directly when the user asks you to do the work, such as a documentation update or a simple fix. Use edit or write, verify the result, and report it in chat. If the user says to do it yourself, do not delegate or retry a declined handoff. " +
+      "For larger changes, or when the user explicitly asks for Scribe, use nome delegate with a change id, the plan summary, and complete OpenSpec proposal.md, design.md, " +
       "tasks.md and specs/<capability>/spec.md. Nome asks for approval once and starts Scribe from a private snapshot of the current files. " +
       "Keep cross-repository work in this chat. Use nome workspace to list repositories. Set repository and branch for a sibling delegate or draft, and references for read-only companion source. Use repository on later actions for that target. Preview with the project development commands. " +
       "Inspect CI, Dockerfiles and test scripts to choose checks for the plan. For a new repo, pass testSetup when automatic npm unit checks are unsuitable. " +

@@ -343,7 +343,7 @@ test("Nome selects an existing branch and restores its tools and settings on reo
   await chat.command("nome", "feature");
   assert.match(chat.notices.at(-1), /feature at \w+/);
   assert.deepEqual(chat.prompts, []);
-  assert.deepEqual(chat.active(), ["read", "find", "ls", "grep", "bash", "git", "nome"]);
+  assert.deepEqual(chat.active(), ["read", "find", "ls", "grep", "bash", "git", "nome", "edit", "write"]);
   const status = await chat.action({ action: "status" });
   assert.equal(status.scribe, "idle");
   assert.equal(status.branch, "feature");
@@ -356,7 +356,8 @@ test("Nome selects an existing branch and restores its tools and settings on reo
   await reopened.event("before_agent_start", { systemPrompt: "Base" });
   assert.equal(reopened.active().includes("bash"), true);
   assert.equal(await reopened.event("tool_call", { toolName: "bash" }), undefined);
-  assert.equal((await reopened.event("tool_call", { toolName: "write" })).block, true);
+  assert.equal(await reopened.event("tool_call", { toolName: "write" }), undefined);
+  assert.equal(await reopened.event("tool_call", { toolName: "edit" }), undefined);
   const fresh = session(second);
   await fresh.command("nome");
   assert.deepEqual(fresh.prompts, []);
