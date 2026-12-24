@@ -22,6 +22,12 @@ const allowed = new Set([...inspection, "bash", "git", "nome", "edit", "write"])
 const nome = resolve(process.env.NOME_SOURCE || process.env.ALEXANDRIA_NOME_SOURCE || fileURLToPath(new URL("..", import.meta.url)));
 const worker = fileURLToPath(new URL("../scripts/nome-scribe.mjs", import.meta.url));
 const sessionEntry = "alexandria:nome";
+
+function isAlexandria(ctx: ExtensionContext) {
+  return ctx.sessionManager.getEntries().findLast(
+    entry => entry.type === "custom" && entry.customType === "alexandria:research-mode",
+  )?.data === true;
+}
 const dialog = { timeout: 120_000 };
 type LegacyProject = TestSettings & { repository: string; branch: string; scribeImage?: string; provider?: string; model?: string };
 type SessionProject = Project & { legacy?: Settings };
@@ -378,6 +384,7 @@ export function registerNome(pi: ExtensionAPI) {
     selection = undefined;
     active = false;
     requestedBranch = undefined;
+    if (isAlexandria(ctx)) return;
     const cwd = await realpath(ctx.cwd).catch(() => ctx.cwd);
     const entry = ctx.sessionManager.getEntries().findLast(item => item.type === "custom" && item.customType === sessionEntry);
     if (entry?.type === "custom") {
@@ -435,6 +442,10 @@ export function registerNome(pi: ExtensionAPI) {
   pi.registerCommand("nome", {
     description: "Start Nome in this coding folder, optionally with a local branch name.",
     async handler(args, ctx) {
+      if (isAlexandria(ctx)) {
+        ctx.ui.notify("Open a new chat to start Nome from an Alexandria session.", "warning");
+        return;
+      }
       const cwd = await realpath(ctx.cwd).catch(() => ctx.cwd);
       if (active) {
         ctx.ui.notify(project
