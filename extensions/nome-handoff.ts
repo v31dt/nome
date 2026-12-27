@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { readdirSync, rmSync, rmdirSync } from "node:fs";
 import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { currentBranch, discoverRepo, nomeState, readSettings, saveSettings, type Project, type RepoSource } from "./nome-project.ts";
+import { currentBranch, discoverRepo, nomeState, readSettings, replaceSettings, saveSettings, type ModelChoice, type Project, type RepoSource, type TestSettings } from "./nome-project.ts";
 
 const exec = promisify(execFile);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -23,12 +24,71 @@ const local = (root: string, path: string) => lstat(join(root, path)).catch(erro
   if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
 });
 
-export type Handoff = { id: string; root: string; state: string; project: Project; checkout?: { common: string; branch: string | null } };
+export type Handoff = { id: string; root: string; state: string; project: Project; checkout?: { common: string; branch: string | null }; provisional?: boolean };
 export type HandoffResult =
   | { phase: "ready"; oid?: string; files: string[]; filesTruncated?: boolean; checks: string; review: string; summary?: string; latestCheck?: string }
   | { phase: "conflict"; files?: string[]; patch: string; reason: string };
 
+export type PendingReferenceIdentity = {
+  name: string;
+  root: string;
+  common: string;
+  head: string;
+  rootDevice: string;
+  rootInode: string;
+  commonDevice: string;
+  commonInode: string;
+};
+
+export type PendingHandoff = {
+  version: 1;
+  id: string;
+  description: string;
+  artifacts: Record<string, string>;
+  target: {
+    root: string;
+    repository?: string;
+    checkout?: { common: string; branch: string | null };
+  };
+  references: string[];
+  referenceIdentities?: PendingReferenceIdentity[];
+  checkProfile: TestSettings & { scribe: ModelChoice; thinking: string };
+  timestamp: string;
+};
+
 export const handoffRecord = (sessionId: string) => join(nomeState(), "handoffs", digest(sessionId), "current.json");
+export const pendingHandoffRecord = (sessionId: string, root: string) =>
+  join(nomeState(), "handoffs", digest(sessionId), "pending", digest(root) + ".json");
+export const readPendingHandoff = (sessionId: string, root: string) =>
+  readSettings<PendingHandoff>(pendingHandoffRecord(sessionId, root));
+export function listPendingHandoffs(sessionId: string): PendingHandoff[] {
+  const directory = join(nomeState(), "handoffs", digest(sessionId), "pending");
+  let entries: string[];
+  try {
+    entries = readdirSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  return entries
+    .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+    .map(name => readSettings<PendingHandoff>(join(directory, name)))
+    .filter((pending): pending is PendingHandoff => !!pending && pending.version === 1);
+}
+export function savePendingHandoff(sessionId: string, pending: PendingHandoff) {
+  replaceSettings(pendingHandoffRecord(sessionId, pending.target.root), pending);
+}
+export function removePendingHandoff(sessionId: string, root: string) {
+  const path = pendingHandoffRecord(sessionId, root);
+  rmSync(path, { force: true });
+  try { rmdirSync(dirname(path)); } catch { /* Another pending slot in this session remains. */ }
+}
+export function removePendingIfCurrent(sessionId: string, pending: PendingHandoff) {
+  const current = readPendingHandoff(sessionId, pending.target.root);
+  if (current && JSON.stringify(current) === JSON.stringify(pending)) {
+    removePendingHandoff(sessionId, pending.target.root);
+  }
+}
 const resultFile = (handoff: Handoff) => join(handoff.state, "result.json");
 export const handoffResult = (handoff: Handoff) => readSettings<HandoffResult>(resultFile(handoff));
 

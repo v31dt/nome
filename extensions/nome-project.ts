@@ -51,6 +51,18 @@ export function saveSettings<T extends object>(path: string, update: Partial<T>)
   }
 }
 
+export function replaceSettings<T extends object>(path: string, value: T) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${randomUUID()}`;
+  try {
+    writeFileSync(temporary, JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    renameSync(temporary, path);
+    return value;
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
 async function git(cwd: string, args: string[], allowFailure = false) {
   const result = await exec("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], {
     env: { PATH: process.env.PATH, LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" },

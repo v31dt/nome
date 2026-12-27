@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -255,7 +255,11 @@ if (fs.existsSync(limit)) {
     await chat.command("nome");
     if (mode === "fresh") {
       chat.confirmations.push(false);
-      assert.deepEqual(await chat.action(request), { approved: false });
+      const missed = await chat.action(request);
+      assert.equal(missed.approved, false);
+      assert.equal(missed.id, plan.id);
+      assert.equal(missed.pending.target, await realpath(cwd));
+      assert.match(missed.next, /nome approve/);
       assert.equal(await readFile(file, "utf8"), "local work\n");
       assert.equal(existsSync(join(cwd, "openspec")), false);
       chat.prompts.length = 0;
@@ -357,6 +361,415 @@ if (fs.existsSync(limit)) {
       assert.equal(git(cwd, "diff", "--cached"), before);
     } else assert.equal(existsSync(join(cwd, ".git")), false);
   }
+});
+
+test("pending handoff approvals survive a missed dialog, reopen exactly, and stay isolated", {
+  skip: !existsSync(join(nome, "node_modules/.bin/openspec")),
+}, async t => {
+  const { directory, state } = await fixture(t);
+  const bin = join(directory, "bin");
+  await mkdir(bin);
+  const previous = process.env.PATH;
+  process.env.PATH = bin + ":" + previous;
+  t.after(() => { process.env.PATH = previous; });
+  await writeFile(join(bin, "podman"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const { join } = require("node:path");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+if (args[0] === "info") console.log("true");
+if (args[0] === "image") process.exit(0);
+if (args[0] === "run") {
+  const workspace = args.find(arg => arg.endsWith(":/workspace:rw,Z")).split(":/workspace:")[0];
+  if (args.includes("--detach")) fs.writeFileSync(join(__dirname, "workspace"), workspace);
+  else {
+    const [image, ...command] = args.slice(args.indexOf("--") + 1);
+    const result = spawnSync(command[0], command.slice(1), { cwd: workspace, stdio: "inherit" });
+    process.exitCode = result.status ?? 1;
+  }
+}
+`, { mode: 0o700 });
+  await writeFile(join(bin, "pi"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const { join } = require("node:path");
+const workspace = fs.readFileSync(join(__dirname, "workspace"), "utf8");
+const file = join(workspace, "src/hello.txt");
+if (!fs.readFileSync(file, "utf8").startsWith("local work")) process.exit(2);
+fs.writeFileSync(file, "local work reviewed\\n");
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop",
+  content: [{ type: "text", text: JSON.stringify({ summary: "implemented", completed: [1] }) }] } }));
+console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
+`, { mode: 0o700 });
+  saveSettings(sharedSettings(), { scribe: { provider: model.provider, id: model.id } });
+  const cwd = join(directory, "source");
+  await repository(cwd);
+  await writeFile(join(cwd, "src", "hello.txt"), "local work\n");
+  const tests = { checks: [[process.execPath, "-e", "process.exit(0)"]], testImage: "fixture" };
+  const artifacts = {
+    "proposal.md": "## Why\n\nRevise the greeting.\n\n## What Changes\n\n- Update the greeting.\n\n## Impact\n\n- src/hello.txt\n",
+    "design.md": "## Context\n\nThe repository has a greeting file.\n\n## Goals / Non-Goals\n\n- Update the greeting.\n\n## Decisions\n\n- Update the file in place.\n",
+    "tasks.md": "## 1. Greeting\n\n- [ ] 1.1 Update the greeting.\n",
+    "specs/greeting/spec.md": "## ADDED Requirements\n\n### Requirement: Greeting\nThe app SHALL show a greeting.\n\n#### Scenario: Greeting\n- **WHEN** the app runs\n- **THEN** it shows the greeting\n",
+  };
+  const request = { action: "delegate", id: "pending-one", message: "Update the greeting.", artifacts, testSetup: tests };
+  const pendingFiles = async () => (await readdir(join(state, "handoffs"), { recursive: true }).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  })).filter(path => path.includes("pending") && path.endsWith(".json"));
+  const chat = session(cwd);
+  await chat.command("nome");
+  chat.confirmations.push(false);
+  const missed = await chat.action(request);
+  assert.equal(missed.approved, false);
+  assert.equal(missed.id, "pending-one");
+  assert.equal(missed.pending.target, await realpath(cwd));
+  assert.match(missed.next, /nome approve/);
+  assert.equal(existsSync(join(cwd, "openspec")), false);
+  assert.equal((await pendingFiles()).length, 1);
+  const sessionDir = (await readdir(join(state, "handoffs"))).find(name => /^[a-f0-9]{64}$/.test(name));
+  assert.deepEqual(await readdir(join(state, "handoffs", sessionDir)), ["pending"]);
+  const status = await chat.action({ action: "status" });
+  assert.equal(status.scribe, "awaiting-approval");
+  assert.equal(status.id, "pending-one");
+  assert.equal(status.pending.target, await realpath(cwd));
+  const reopened = session(cwd, chat.entries);
+  await reopened.event("session_start");
+  assert.equal((await reopened.action({ action: "status" })).pending.id, "pending-one");
+  reopened.confirmations.push(true);
+  const first = await reopened.action({ action: "approve", id: "pending-one" });
+  assert.equal(reopened.approvalDetails.at(-1), chat.approvalDetails[0]);
+  assert.equal(first.reviewRequested, true, first.state?.error);
+  for (const name of ["current.json", "repo-source.json"]) {
+    const pointer = JSON.parse(await readFile(join(state, "handoffs", sessionDir, name), "utf8"));
+    assert.equal(pointer.provisional, undefined);
+    assert.equal(pointer.id, "pending-one");
+  }
+  assert.equal((await pendingFiles()).length, 0);
+  const final = await reopened.action({ action: "review", id: "pending-one", expected: first.oid, verdict: "pass", findings: "Ready." });
+  assert.equal(final.phase, "ready", final.reason);
+  assert.equal(await readFile(join(cwd, "src", "hello.txt"), "utf8"), "local work reviewed\n");
+
+  const otherChat = session(cwd);
+  await otherChat.command("nome");
+  otherChat.confirmations.push(false);
+  await otherChat.action({ ...request, id: "pending-two", message: "Second plan." });
+  const thirdChat = session(cwd);
+  await thirdChat.command("nome");
+  thirdChat.confirmations.push(false);
+  await thirdChat.action({ ...request, id: "pending-three", message: "Third plan." });
+  assert.equal((await pendingFiles()).length, 2);
+  assert.deepEqual(await otherChat.action({ action: "cancel", id: "pending-two" }), { discarded: true, id: "pending-two", target: await realpath(cwd) });
+  assert.equal((await thirdChat.action({ action: "status" })).pending.id, "pending-three");
+  assert.equal((await pendingFiles()).length, 1);
+
+  thirdChat.confirmations.push(false);
+  await thirdChat.action({ ...request, id: "pending-four", message: "Fourth plan.", artifacts: { ...artifacts, "proposal.md": "## Why\n\nFourth plan.\n" } });
+  assert.equal((await thirdChat.action({ action: "status" })).pending.id, "pending-four");
+  await assert.rejects(thirdChat.action({ action: "cancel", id: "pending-three" }));
+  assert.equal((await thirdChat.action({ action: "status" })).pending.id, "pending-four");
+  assert.deepEqual(await thirdChat.action({ action: "cancel", id: "pending-four" }), { discarded: true, id: "pending-four", target: await realpath(cwd) });
+  assert.equal((await pendingFiles()).length, 0);
+
+  otherChat.confirmations.push(false);
+  await otherChat.action({ ...request, id: "pending-stale", message: "Stale plan." });
+  git(cwd, "switch", "-c", "other");
+  otherChat.confirmations.push(true);
+  await assert.rejects(otherChat.action({ action: "approve", id: "pending-stale" }), /checkout changed|branch/i);
+  assert.equal((await otherChat.action({ action: "status" })).pending.id, "pending-stale");
+  git(cwd, "switch", "main");
+  otherChat.confirmations.push(true, true);
+  const duplicate = await Promise.allSettled([
+    otherChat.action({ action: "approve", id: "pending-stale" }),
+    otherChat.action({ action: "approve", id: "pending-stale" }),
+  ]);
+  assert.equal(duplicate.filter(result => result.status === "fulfilled").length, 1);
+  const rejected = duplicate.find(result => result.status === "rejected");
+  assert.match(rejected.reason.message, /already starting/i);
+  const started = duplicate.find(result => result.status === "fulfilled").value;
+  assert.equal(started.reviewRequested, true, started.state?.error);
+  assert.equal((await pendingFiles()).length, 0);
+  const finalStale = await otherChat.action({ action: "review", id: "pending-stale", expected: started.oid, verdict: "pass", findings: "Ready." });
+  assert.equal(finalStale.phase, "ready", finalStale.reason);
+});
+
+test("sibling pending approvals are visible, reference identity is checked, and saved checks survive reopen", {
+  skip: !existsSync(join(nome, "node_modules/.bin/openspec")),
+}, async t => {
+  const { directory, state } = await fixture(t);
+  const bin = join(directory, "bin");
+  await mkdir(bin);
+  const previous = process.env.PATH;
+  process.env.PATH = bin + ":" + previous;
+  t.after(() => { process.env.PATH = previous; });
+  await writeFile(join(bin, "podman"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const { join } = require("node:path");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+if (args[0] === "info") console.log("true");
+if (args[0] === "image") process.exit(0);
+if (args[0] === "run") {
+  const workspace = args.find(arg => arg.endsWith(":/workspace:rw,Z")).split(":/workspace:")[0];
+  if (args.includes("--detach")) fs.writeFileSync(join(__dirname, "workspace"), workspace);
+  else {
+    const [image, ...command] = args.slice(args.indexOf("--") + 1);
+    const result = spawnSync(command[0], command.slice(1), { cwd: workspace, stdio: "inherit" });
+    process.exitCode = result.status ?? 1;
+  }
+}
+`, { mode: 0o700 });
+  await writeFile(join(bin, "pi"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const { join } = require("node:path");
+if (process.argv[process.argv.indexOf("--thinking") + 1] !== "high") process.exit(3);
+const workspace = fs.readFileSync(join(__dirname, "workspace"), "utf8");
+const file = join(workspace, "src/hello.txt");
+if (!fs.readFileSync(file, "utf8").startsWith("local work")) process.exit(2);
+fs.writeFileSync(file, "local work reviewed\\n");
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop",
+  content: [{ type: "text", text: JSON.stringify({ summary: "implemented", completed: [1] }) }] } }));
+console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
+`, { mode: 0o700 });
+  saveSettings(sharedSettings(), { scribe: { provider: model.provider, id: model.id } });
+  const source = join(directory, "source");
+  const siblingOne = join(directory, "sibling-one");
+  const siblingTwo = join(directory, "sibling-two");
+  const reference = join(directory, "ref");
+  for (const path of [source, siblingOne, siblingTwo, reference]) await repository(path);
+  await writeFile(join(siblingOne, "src", "hello.txt"), "local work\n");
+  await writeFile(join(siblingTwo, "src", "hello.txt"), "local work\n");
+  const tests = { checks: [[process.execPath, "-e", "process.exit(0)"]], testImage: "fixture" };
+  const artifacts = {
+    "proposal.md": "## Why\n\nRevise the greeting.\n\n## What Changes\n\n- Update the greeting.\n\n## Impact\n\n- src/hello.txt\n",
+    "design.md": "## Context\n\nThe repository has a greeting file.\n\n## Goals / Non-Goals\n\n- Update the greeting.\n\n## Decisions\n\n- Update the file in place.\n",
+    "tasks.md": "## 1. Greeting\n\n- [ ] 1.1 Update the greeting.\n",
+    "specs/greeting/spec.md": "## ADDED Requirements\n\n### Requirement: Greeting\nThe app SHALL show a greeting.\n\n#### Scenario: Greeting\n- **WHEN** the app runs\n- **THEN** it shows the greeting\n",
+  };
+  const chat = session(source);
+  await chat.command("nome");
+  chat.confirmations.push(false);
+  const refMissed = await chat.action({
+    action: "delegate", repository: "sibling-one", id: "ref-plan", message: "Reference plan.",
+    artifacts, references: ["ref"], testSetup: tests,
+  });
+  assert.equal(refMissed.approved, false);
+  assert.equal(refMissed.pending.id, "ref-plan");
+  assert.equal(refMissed.pending.repository, "sibling-one");
+  assert.equal(refMissed.pending.target, await realpath(siblingOne));
+  assert.match(refMissed.next, /repository sibling-one/);
+  await rm(reference, { recursive: true, force: true });
+  await repository(reference);
+  await writeFile(join(reference, "src", "hello.txt"), "replacement\n");
+  git(reference, "add", ".");
+  git(reference, "commit", "-qm", "Replacement reference");
+  chat.confirmations.push(true);
+  await assert.rejects(chat.action({ action: "approve", id: "ref-plan", repository: "sibling-one" }), /reference repository ref changed/i);
+  chat.confirmations.length = 0;
+  assert.equal((await chat.action({ action: "status", repository: "sibling-one" })).pending.id, "ref-plan");
+  assert.deepEqual(await chat.action({ action: "cancel", id: "ref-plan", repository: "sibling-one" }), {
+    discarded: true, id: "ref-plan", target: await realpath(siblingOne),
+  });
+
+  const base = { action: "delegate", message: "Sibling plan.", artifacts, testSetup: tests };
+  chat.confirmations.push(false);
+  await chat.action({ ...base, repository: "sibling-one", id: "sib-one" });
+  chat.confirmations.push(false);
+  await chat.action({ ...base, repository: "sibling-two", id: "sib-two" });
+  const both = await chat.action({ action: "status" });
+  assert.equal(both.scribe, "awaiting-approval");
+  assert.equal(both.ambiguous, true);
+  assert.deepEqual(both.pendingProposals.map(item => item.id).sort(), ["sib-one", "sib-two"]);
+  const siblingOneReal = await realpath(siblingOne);
+  assert.ok(both.pendingProposals.some(item => item.repository === "sibling-one" && item.target === siblingOneReal));
+  await assert.rejects(chat.action({ action: "approve", id: "sib-one" }), /repository sibling-one/i);
+  await assert.rejects(chat.action({ action: "cancel", id: "sib-one" }), /repository sibling-one/i);
+  assert.deepEqual(await chat.action({ action: "cancel", id: "sib-two", repository: "sibling-two" }), {
+    discarded: true, id: "sib-two", target: await realpath(siblingTwo),
+  });
+  const single = await chat.action({ action: "status" });
+  assert.equal(single.id, "sib-one");
+  assert.equal(single.pending.repository, "sibling-one");
+  assert.equal(single.pending.target, await realpath(siblingOne));
+
+  saveSettings(sharedSettings(), { thinking: "off" });
+  saveSettings(repoSettings((await discoverRepo(siblingOne)).common), {
+    tests: { checks: [[process.execPath, "-e", "process.exit(1)"]], testImage: "fixture" },
+  });
+  chat.confirmations.push(true);
+  const started = await chat.action({ action: "approve", id: "sib-one", repository: "sibling-one" });
+  assert.equal(started.reviewRequested, true, started.state?.error);
+  assert.match(chat.approvalDetails.at(-1), /Sibling plan\./);
+  assert.match(chat.approvalDetails.at(-1), /thinking high/);
+  const remaining = (await readdir(join(state, "handoffs"), { recursive: true })).filter(path => path.includes("pending") && path.endsWith(".json"));
+  assert.equal(remaining.length, 0);
+  const final = await chat.action({ action: "review", repository: "sibling-one", id: "sib-one", expected: started.oid, verdict: "pass", findings: "Ready." });
+  assert.equal(final.phase, "ready", final.reason);
+  assert.equal(await readFile(join(siblingOne, "src", "hello.txt"), "utf8"), "local work reviewed\n");
+});
+
+test("pending approval interruption is recoverable and implicit and explicit starts cannot overlap", {
+  skip: !existsSync(join(nome, "node_modules/.bin/openspec")),
+}, async t => {
+  const { directory, state } = await fixture(t);
+  const bin = join(directory, "bin");
+  await mkdir(bin);
+  const previous = process.env.PATH;
+  process.env.PATH = bin + ":" + previous;
+  t.after(() => { process.env.PATH = previous; });
+  await writeFile(join(bin, "podman"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const { join } = require("node:path");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+if (args[0] === "info") console.log("true");
+if (args[0] === "image") process.exit(0);
+if (args[0] === "run") {
+  const workspace = args.find(arg => arg.endsWith(":/workspace:rw,Z")).split(":/workspace:")[0];
+  if (args.includes("--detach")) fs.writeFileSync(join(__dirname, "workspace"), workspace);
+  else {
+    const [image, ...command] = args.slice(args.indexOf("--") + 1);
+    const result = spawnSync(command[0], command.slice(1), { cwd: workspace, stdio: "inherit" });
+    process.exitCode = result.status ?? 1;
+  }
+}
+`, { mode: 0o700 });
+  await writeFile(join(bin, "pi"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const { join } = require("node:path");
+fs.writeFileSync(join(__dirname, "scribe-ran"), "");
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+const workspace = fs.readFileSync(join(__dirname, "workspace"), "utf8");
+const file = join(workspace, "src/hello.txt");
+if (!fs.readFileSync(file, "utf8").startsWith("local work")) process.exit(2);
+fs.writeFileSync(file, "local work reviewed\\n");
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop",
+  content: [{ type: "text", text: JSON.stringify({ summary: "implemented", completed: [1] }) }] } }));
+console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
+`, { mode: 0o700 });
+  saveSettings(sharedSettings(), { scribe: { provider: model.provider, id: model.id } });
+  const cwd = join(directory, "source");
+  await repository(cwd);
+  await writeFile(join(cwd, "src", "hello.txt"), "local work\n");
+  const tests = { checks: [[process.execPath, "-e", "process.exit(0)"]], testImage: "fixture" };
+  const artifacts = {
+    "proposal.md": "## Why\n\nRevise the greeting.\n\n## What Changes\n\n- Update the greeting.\n\n## Impact\n\n- src/hello.txt\n",
+    "design.md": "## Context\n\nThe repository has a greeting file.\n\n## Goals / Non-Goals\n\n- Update the greeting.\n\n## Decisions\n\n- Update the file in place.\n",
+    "tasks.md": "## 1. Greeting\n\n- [ ] 1.1 Update the greeting.\n",
+    "specs/greeting/spec.md": "## ADDED Requirements\n\n### Requirement: Greeting\nThe app SHALL show a greeting.\n\n#### Scenario: Greeting\n- **WHEN** the app runs\n- **THEN** it shows the greeting\n",
+  };
+  const request = { action: "delegate", id: "interrupted", message: "Update the greeting.", artifacts, testSetup: tests };
+  const chat = session(cwd);
+  await chat.command("nome");
+  chat.confirmations.push(false);
+  await chat.action(request);
+  const stop = new AbortController();
+  chat.confirmations.push(true);
+  const logged = [];
+  const originalError = console.error;
+  console.error = (...args) => { logged.push(args.join(" ")); };
+  let interrupted;
+  try {
+    interrupted = await chat.action({ action: "approve", id: "interrupted" }, stop.signal, status => {
+      if (status === "Preparing handoff") stop.abort();
+    });
+  } catch (error) {
+    assert.match(error.message, /abort/i);
+  } finally {
+    console.error = originalError;
+  }
+  if (interrupted) assert.notEqual(interrupted.state?.phase, "running");
+  assert.ok(!logged.some(line => line.includes("project/interrupted")));
+  assert.equal((await chat.action({ action: "status" })).pending.id, "interrupted");
+  const sessionDir = (await readdir(join(state, "handoffs"))).find(name => /^[a-f0-9]{64}$/.test(name));
+  const entries = await readdir(join(state, "handoffs", sessionDir));
+  assert.ok(!entries.includes("current.json"));
+  assert.ok(!entries.some(name => name.startsWith("repo-")));
+  chat.confirmations.push(true);
+  const first = await chat.action({ action: "approve", id: "interrupted" });
+  assert.equal(first.reviewRequested, true, first.state?.error);
+  const final = await chat.action({ action: "review", id: "interrupted", expected: first.oid, verdict: "pass", findings: "Ready." });
+  assert.equal(final.phase, "ready", final.reason);
+
+  const marker = join(bin, "scribe-ran");
+  await rm(marker, { force: true });
+  chat.confirmations.push(false);
+  await chat.action({ ...request, id: "pointer-fail", message: "Pointer failure plan." });
+  const repoPointer = join(state, "handoffs", sessionDir, "repo-source.json");
+  await rm(repoPointer, { recursive: true, force: true });
+  await mkdir(repoPointer);
+  chat.confirmations.push(true);
+  await assert.rejects(chat.action({ action: "approve", id: "pointer-fail" }));
+  assert.equal(existsSync(marker), false);
+  assert.equal(existsSync(join(state, "handoffs", sessionDir, "current.json")), false);
+  await rm(repoPointer, { recursive: true, force: true });
+  assert.equal((await chat.action({ action: "status" })).pending.id, "pointer-fail");
+  assert.equal(existsSync(repoPointer), false);
+  chat.confirmations.push(true);
+  const pointerRetry = await chat.action({ action: "approve", id: "pointer-fail" });
+  assert.equal(pointerRetry.reviewRequested, true, pointerRetry.state?.error);
+  const pointerFinal = await chat.action({ action: "review", id: "pointer-fail", expected: pointerRetry.oid, verdict: "pass", findings: "Ready." });
+  assert.equal(pointerFinal.phase, "ready", pointerFinal.reason);
+
+  await rm(marker, { force: true });
+  const invalid = { ...artifacts };
+  delete invalid["design.md"];
+  chat.confirmations.push(false);
+  await chat.action({ ...request, id: "approve-fail", message: "Invalid plan.", artifacts: invalid });
+  chat.confirmations.push(true);
+  await assert.rejects(chat.action({ action: "approve", id: "approve-fail" }), /Missing OpenSpec artifact design\.md/);
+  assert.equal(existsSync(marker), false);
+  assert.equal(existsSync(join(state, "handoffs", sessionDir, "current.json")), false);
+  assert.equal(existsSync(join(state, "handoffs", sessionDir, "repo-source.json")), false);
+  assert.equal((await chat.action({ action: "status" })).pending.id, "approve-fail");
+  await chat.action({ action: "cancel", id: "approve-fail" });
+
+  chat.confirmations.push(false);
+  await chat.action({ ...request, id: "approved-paused", message: "Approved paused plan." });
+  const pendingDir = join(state, "handoffs", sessionDir, "pending");
+  const pendingName = (await readdir(pendingDir))[0];
+  const pendingPath = join(pendingDir, pendingName);
+  const savedPending = await readFile(pendingPath, "utf8");
+  const stopApproved = new AbortController();
+  chat.confirmations.push(true);
+  const pausedApproved = await chat.action({ action: "approve", id: "approved-paused" }, stopApproved.signal, status => {
+    if (status.startsWith("Scribe · attempt 1")) stopApproved.abort();
+  });
+  assert.equal(pausedApproved.state?.phase, "paused", pausedApproved.state?.error);
+  assert.ok(pausedApproved.state?.approved);
+  await mkdir(pendingDir, { recursive: true, mode: 0o700 });
+  await writeFile(pendingPath, savedPending, { mode: 0o600 });
+  for (const name of ["current.json", "repo-source.json"]) {
+    const path = join(state, "handoffs", sessionDir, name);
+    const pointer = JSON.parse(await readFile(path, "utf8"));
+    pointer.provisional = true;
+    await writeFile(path, JSON.stringify(pointer, null, 2) + "\n");
+  }
+  chat.confirmations.push(true);
+  await assert.rejects(chat.action({ action: "approve", id: "approved-paused" }), /already in progress.*approved|approved work/i);
+  chat.confirmations.length = 0;
+  const pointerAfter = JSON.parse(await readFile(join(state, "handoffs", sessionDir, "current.json"), "utf8"));
+  assert.equal(pointerAfter.provisional, true);
+  const pausedStatus = await chat.action({ action: "status" });
+  assert.equal(pausedStatus.state.phase, "paused");
+  assert.equal(pausedStatus.pending.id, "approved-paused");
+  const resumed = await chat.action({ action: "resume", id: "approved-paused", expected: pausedApproved.oid });
+  assert.equal(resumed.reviewRequested, true, resumed.state?.error);
+  const finalPaused = await chat.action({ action: "review", id: "approved-paused", expected: resumed.oid, verdict: "pass", findings: "Ready." });
+  assert.equal(finalPaused.phase, "ready", finalPaused.reason);
+  await chat.action({ action: "cancel", id: "approved-paused" });
+
+  chat.confirmations.push(true);
+  const outcomes = await Promise.allSettled([
+    chat.action({ ...request, id: "contention" }),
+    chat.action({ ...request, id: "contention", repository: "source" }),
+  ]);
+  assert.equal(outcomes.filter(result => result.status === "fulfilled").length, 1);
+  const rejected = outcomes.find(result => result.status === "rejected");
+  assert.match(rejected.reason.message, /already (?:starting|in progress)/i);
+  const started = outcomes.find(result => result.status === "fulfilled").value;
+  assert.equal(started.reviewRequested, true, started.state?.error);
+  const finalContention = await chat.action({ action: "review", id: "contention", expected: started.oid, verdict: "pass", findings: "Ready." });
+  assert.equal(finalContention.phase, "ready", finalContention.reason);
 });
 
 test("Nome opens and restores a chat in a fresh folder before Git is needed", async t => {

@@ -491,12 +491,13 @@ export class Workflow {
       const current: Change = change;
       const paused = signal.aborted && signal.reason === 'pause';
       const cancelled = signal.aborted && !this.stopping && !paused;
+      const message = error instanceof Error ? error.message : typeof error === 'string' ? error : String(error);
       await this.serial(() => this.save(repo, current, {
         ...current.state, phase: cancelled ? 'cancelled' : 'paused',
         infrastructureFailure: !cancelled,
-        error: cancelled ? undefined : paused ? ((error as Error).message.startsWith('Stopped.')
-          ? (error as Error).message : 'Stopped. Resume from the last saved revision.')
-          : this.stopping ? 'Interrupted. Resume to continue.' : (error as Error).message,
+        error: cancelled ? undefined : paused ? (message.startsWith('Stopped.')
+          ? message : 'Stopped. Resume from the last saved revision.')
+          : this.stopping ? 'Interrupted. Resume to continue.' : message,
       }));
     } finally {
       this.active = undefined;

@@ -3,19 +3,23 @@ import { basename, dirname as parentDir } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { lstat, mkdir, readFile, readdir, realpath } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
+import { lstat, mkdir, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { registerNomeGit } from "./nome-git.ts";
 import { inspectCandidate } from "./nome-inspect.ts";
-import { handoffRecord, handoffResult, newHandoff, publishHandoff, snapshotHandoff, type Handoff } from "./nome-handoff.ts";
+import {
+  handoffRecord, handoffResult, listPendingHandoffs, newHandoff, pendingHandoffRecord, publishHandoff,
+  readPendingHandoff, removePendingHandoff, removePendingIfCurrent, savePendingHandoff, snapshotHandoff,
+  type Handoff, type PendingHandoff, type PendingReferenceIdentity,
+} from "./nome-handoff.ts";
 import {
   branchRevision, createTarget, currentBranch, discoverRepo, findBranchRevision, localBranches, managedProject, privateBranch,
-  readSettings, refreshTarget, repoSettings, runSettings, saveSettings, sharedSettings, workflowState,
-  type ModelChoice, type Project, type Settings, type TestSettings,
+  readSettings, refreshTarget, replaceSettings, repoSettings, runSettings, saveSettings, sharedSettings, workflowState,
+  type ModelChoice, type Project, type RepoSource, type Settings, type TestSettings,
 } from "./nome-project.ts";
 
 const inspection = ["read", "find", "ls", "grep"];
@@ -38,7 +42,7 @@ type RunSettings = TestSettings & { scribe: ModelChoice; thinking: string };
 function scribeEffort(value?: string) {
   return value && efforts.includes(value) ? value : "high";
 }
-type Revision = { oid: string; state: { id: string; base: string; phase: string; step?: string; error?: string; corrections?: number; partialWork?: boolean; infrastructureFailure?: boolean } };
+type Revision = { oid: string; state: { id: string; base: string; phase: string; step?: string; approved?: string; error?: string; corrections?: number; partialWork?: boolean; infrastructureFailure?: boolean } };
 type Answer = Record<string, unknown>;
 type Review = { id: string; oid: string; reply: (answer: Answer) => void };
 type Controller = {
@@ -50,6 +54,12 @@ type Controller = {
 const storage = globalThis as typeof globalThis & { [key: symbol]: Map<string, Promise<Controller>> };
 const controllers = storage[Symbol.for("alexandria.nome.projects")] ??= new Map();
 const handoffsStarting = new Set<string>();
+function acquireHandoffLocks(keys: string[]) {
+  const unique = [...new Set(keys)];
+  if (unique.some(key => handoffsStarting.has(key))) throw new Error("A handoff is already starting in this chat.");
+  for (const key of unique) handoffsStarting.add(key);
+  return () => { for (const key of unique) handoffsStarting.delete(key); };
+}
 const validArgv = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0 &&
   value.every(arg => typeof arg === "string" && arg.length && !arg.includes("\0"));
 
@@ -216,6 +226,194 @@ function describeChecks(settings: RunSettings) {
     (settings.setup === "npm-ci" ? "\nSetup downloads locked npm dependencies from the public npm registry with install scripts disabled. Scribe runs offline with those tools. Independent verification installs its own dependencies." : "");
 }
 
+function handoffPreview(root: string, hasCheckout: boolean, branch: string | null, message: string,
+  artifacts: Record<string, string>, referenceRoots: string[], implementation: RunSettings) {
+  const preview = `${root}${hasCheckout ? "\nBranch " + (branch ?? "(detached HEAD)") : ""}\n\n${message}\n\n${artifacts["proposal.md"] ?? ""}\n\n${artifacts["tasks.md"] ?? ""}`;
+  return preview +
+    (referenceRoots.length ? "\nRead-only references at HEAD: " + referenceRoots.map(root => basename(root)).join(", ") : "") +
+    describeChecks(implementation) + "\n\nAfter the checks and review pass, the edits will be applied to this folder as unstaged changes.";
+}
+
+function removeHandoffPointer(path: string, handoff: Handoff) {
+  let current: Handoff | undefined;
+  try {
+    current = readSettings<Handoff>(path);
+  } catch {
+    return;
+  }
+  if (current && current.id === handoff.id && current.root === handoff.root && current.state === handoff.state) {
+    rmSync(path, { force: true });
+  }
+}
+
+function pendingSummary(pending: PendingHandoff) {
+  return {
+    id: pending.id,
+    target: pending.target.root,
+    branch: pending.target.checkout?.branch ?? null,
+    ...(pending.target.repository ? { repository: pending.target.repository } : {}),
+    timestamp: pending.timestamp,
+  };
+}
+
+function pendingReopenMessage(pending: PendingHandoff) {
+  return `Reopen with nome approve using change ID ${pending.id}` +
+    (pending.target.repository ? ` and repository ${pending.target.repository}` : "") +
+    ", or discard it with nome cancel.";
+}
+
+function pendingStatus(pending: PendingHandoff) {
+  const summary = pendingSummary(pending);
+  return {
+    scribe: "awaiting-approval",
+    ...summary,
+    pending: summary,
+    next: pendingReopenMessage(pending),
+  };
+}
+
+function declinedPending(pending: PendingHandoff) {
+  const summary = pendingSummary(pending);
+  return { approved: false, ...summary, pending: summary, next: pendingReopenMessage(pending) };
+}
+
+async function canonicalTarget(cwd: string, selected?: string) {
+  const folder = selected ?? cwd;
+  const source = await discoverRepo(folder);
+  return source?.root ?? await realpath(folder).catch(() => folder);
+}
+
+async function validatePendingProfile(ctx: ExtensionContext, pending: PendingHandoff) {
+  const profile = pending.checkProfile;
+  if (!profile || !validTestSettings(profile) || !profile.scribe ||
+      typeof profile.scribe.provider !== "string" || typeof profile.scribe.id !== "string" ||
+      typeof profile.thinking !== "string" || !efforts.includes(profile.thinking)) {
+    throw new Error("The saved check settings are invalid. Delegate the plan again.");
+  }
+  const models = await availableScribes(ctx);
+  if (!models.some(model => model.provider === profile.scribe.provider && model.id === profile.scribe.id)) {
+    throw new Error("The saved Scribe model is unavailable. Choose a model in /nome-config, then delegate again.");
+  }
+  requirePodman();
+  if (profile.setup === "npm-ci" && !existsSync(join(pending.target.root, "package-lock.json"))) {
+    throw new Error("The npm dependency setup needs a package-lock.json in the project root.");
+  }
+  try {
+    execFileSync("podman", ["image", "exists", profile.testImage], { stdio: "ignore" });
+  } catch {
+    throw new Error(`The check image ${profile.testImage} is missing from rootless Podman. Choose an installed image or explain what needs to be installed.`);
+  }
+  return profile as RunSettings;
+}
+
+async function assertNoActiveHandoff(ctx: ExtensionContext, candidates: (Handoff | undefined)[], root: string, id: string, strict = false) {
+  for (const existing of new Set(candidates)) {
+    if (!existing || handoffResult(existing)) continue;
+    const previous = await getController(ctx, existing.project, existing.state);
+    const revision: Revision = await previous.api.workflow.get(previous.api.repo, existing.id);
+    const phase = revision.state.phase;
+    if (["queued", "running", "approval"].includes(phase) ||
+        (existing.root === root && phase === "paused" && (strict || existing.id !== id)) ||
+        (strict && existing.root === root && phase === "draft")) {
+      throw new Error("A handoff is already in progress. Check its status before starting another.");
+    }
+  }
+}
+
+async function referenceIdentity(name: string, root: string): Promise<PendingReferenceIdentity> {
+  const source = await discoverRepo(root);
+  if (!source) throw new Error(`The saved reference repository ${name} is unavailable.`);
+  const rootInfo = await stat(source.root);
+  const commonInfo = await stat(source.common);
+  let head = "";
+  try {
+    head = execFileSync("git", ["-C", source.root, "rev-parse", "--verify", "HEAD"], { encoding: "utf8" }).trim();
+  } catch { /* An empty reference repository still has a distinct identity. */ }
+  return {
+    name,
+    root: source.root,
+    common: source.common,
+    head,
+    rootDevice: String(rootInfo.dev),
+    rootInode: String(rootInfo.ino),
+    commonDevice: String(commonInfo.dev),
+    commonInode: String(commonInfo.ino),
+  };
+}
+
+function sameReferenceIdentity(left: PendingReferenceIdentity, right: PendingReferenceIdentity) {
+  return left.name === right.name && left.root === right.root && left.common === right.common &&
+    left.head === right.head &&
+    left.rootDevice === right.rootDevice && left.rootInode === right.rootInode &&
+    left.commonDevice === right.commonDevice && left.commonInode === right.commonInode;
+}
+
+async function validatePendingForApproval(ctx: ExtensionContext, pending: PendingHandoff, candidates: (Handoff | undefined)[]) {
+  const root = await realpath(pending.target.root).catch(() => {
+    throw new Error("The pending target checkout is no longer available.");
+  });
+  if (root !== pending.target.root) throw new Error("The pending target checkout moved. Delegate the plan again.");
+  const source = await discoverRepo(root);
+  if (pending.target.checkout) {
+    const branch = source ? await currentBranch(root) ?? null : null;
+    if (!source || source.root !== root || source.common !== pending.target.checkout.common ||
+        branch !== pending.target.checkout.branch) {
+      throw new Error("The checkout changed after the proposal was saved. Review the current branch and delegate again.");
+    }
+  } else if (source) {
+    throw new Error("The target checkout changed after the proposal was saved. Delegate the plan again.");
+  }
+  const branch = source ? await currentBranch(root) ?? null : undefined;
+  const workspaceRoots = pending.references.length ? await workspace(ctx.cwd) : new Map<string, string>();
+  const referenceRoots: string[] = [];
+  for (const name of pending.references) {
+    const reference = workspaceRoots.get(name);
+    if (!reference) throw new Error(`The saved reference repository ${name} is unavailable.`);
+    if (reference === pending.target.root) throw new Error("Choose a sibling repository as a reference.");
+    const current = await referenceIdentity(name, reference);
+    if (current.root === pending.target.root) throw new Error("Choose a sibling repository as a reference.");
+    const saved = pending.referenceIdentities?.find(item => item.name === name);
+    if (pending.referenceIdentities && !saved) {
+      throw new Error(`The saved reference selection for ${name} is incomplete. Delegate the plan again.`);
+    }
+    if (saved && !sameReferenceIdentity(saved, current)) {
+      throw new Error(`The reference repository ${name} changed after the proposal was saved. Review the reference selection and delegate again.`);
+    }
+    referenceRoots.push(current.root);
+  }
+  const implementation = await validatePendingProfile(ctx, pending);
+  const activeCandidates: (Handoff | undefined)[] = [];
+  for (const existing of new Set(candidates)) {
+    if (!existing) continue;
+    if (existing.provisional && existing.id === pending.id && existing.root === pending.target.root) {
+      if (handoffResult(existing)) {
+        throw new Error("A handoff is already in progress or complete. Check its status before approving this proposal.");
+      }
+      let previous: Controller;
+      let revision: Revision;
+      try {
+        previous = await getController(ctx, existing.project, existing.state);
+        revision = await previous.api.workflow.get(previous.api.repo, existing.id);
+      } catch {
+        throw new Error("The provisional handoff state could not be verified. Check its status before approving.");
+      }
+      if (revision.state.approved) {
+        throw new Error("A handoff is already in progress with approved work. Check its status or resume it before approving this proposal.");
+      }
+      if (["draft", "paused"].includes(revision.state.phase)) {
+        await previous.api.workflow.action(previous.api.repo, { type: "cancel", id: existing.id, expected: revision.oid });
+        continue;
+      }
+      if (revision.state.phase === "cancelled") continue;
+      activeCandidates.push(existing);
+      continue;
+    }
+    activeCandidates.push(existing);
+  }
+  await assertNoActiveHandoff(ctx, activeCandidates, pending.target.root, pending.id, true);
+  return { root, source, branch, referenceRoots, implementation };
+}
+
 async function openProject(registry: ExtensionContext["modelRegistry"], project: SessionProject, stateDir: string, holder: Omit<Controller, "api">) {
   const [{ Workflow }, { PodmanRunner, ModelLimitError, modelLimitExitCode }, { run }] = await Promise.all(["workflow", "agents", "process"].map(name =>
     import(pathToFileURL(join(nome, "src", name + ".ts")).href)));
@@ -260,7 +458,7 @@ async function openProject(registry: ExtensionContext["modelRegistry"], project:
       }
       const settings = readSettings<RunSettings>(runSettings(stateDir, request.change));
       const shared = sharedScribe();
-      const selected = shared.scribe;
+      const selected = settings?.scribe ?? shared.scribe;
       const model = selected && registry.find(selected.provider, selected.id);
       if (!model || !scribeEndpoint(model)) throw new Error("The selected Scribe model is unavailable. Choose a model in /nome-config, then resume.");
       const auth = await registry.getApiKeyAndHeaders(model);
@@ -268,7 +466,7 @@ async function openProject(registry: ExtensionContext["modelRegistry"], project:
       const endpoint = scribeEndpoint(model, auth.baseUrl);
       if (!endpoint) throw new Error("The isolated Scribe needs a supported HTTPS endpoint.");
       const scribe = {
-        adapter: "pi", provider: model.provider, model: model.id, thinking: scribeEffort(shared.thinking),
+        adapter: "pi", provider: model.provider, model: model.id, thinking: scribeEffort(settings?.thinking ?? shared.thinking),
         image: project.scribeImage ?? "localhost/nome-pi:1",
         endpoint: { baseUrl: endpoint.href, apiKeyEnv: "NOME_SCRIBE_API_KEY", contextWindow: model.contextWindow, maxTokens: model.maxTokens },
       };
@@ -421,6 +619,107 @@ export function registerNome(pi: ExtensionAPI) {
     const tools = pi.getActiveTools();
     if (tools.length !== allowed.size || tools.some(name => !allowed.has(name))) pi.setActiveTools([...allowed]);
   };
+  async function retireProvisional(controller: Controller, next: Handoff) {
+    const { workflow, repo } = controller.api;
+    const revision: Revision = await workflow.get(repo, next.id);
+    if (!["draft", "paused"].includes(revision.state.phase)) return;
+    await workflow.action(repo, { type: "cancel", id: next.id, expected: revision.oid });
+  }
+  async function startApprovedHandoff(options: {
+    ctx: ExtensionContext; sessionId: string; sessionRecord: string; record: string; next: Handoff;
+    implementation: RunSettings; message: string; artifacts: Record<string, string>;
+    referenceRoots: string[]; source?: RepoSource; signal?: AbortSignal;
+    update?: (message: string) => void; pending?: PendingHandoff;
+  }) {
+    const { ctx, sessionId, sessionRecord, record, next, implementation, message, artifacts,
+      referenceRoots, source, signal, update, pending } = options;
+    let controller: Controller | undefined;
+    let approvedQueued = false;
+    const pointerPaths = [...new Set([
+      sessionRecord,
+      record,
+      join(parentDir(sessionRecord), "repo-" + basename(next.root) + ".json"),
+    ])];
+    try {
+      controller = await getController(ctx, next.project, next.state, async () => {
+        await snapshotHandoff(next, source);
+        await snapshotReferences(next.state, referenceRoots);
+      });
+      const { workflow, repo } = controller.api;
+      controller.discussion.set(next.id, { message, artifacts });
+      await workflow.action(repo, { type: "create", id: next.id, message });
+      const draft = await waitForChange(controller, next.id, signal, revision => ["queued", "running"].includes(revision.state.phase), update);
+      if (draft.state.phase !== "draft") {
+        await retireProvisional(controller, next).catch(() => undefined);
+        return { draft };
+      }
+      signal?.throwIfAborted();
+      saveSettings(runSettings(next.state, next.id), implementation);
+      const provisional: Handoff = { ...next, provisional: true };
+      for (const path of pointerPaths) replaceSettings<Handoff>(path, provisional);
+      await workflow.action({ ...repo, checks: implementation.checks, testImage: implementation.testImage, setup: implementation.setup },
+        { type: "approve", id: next.id, expected: draft.oid });
+      approvedQueued = true;
+      for (const path of pointerPaths) replaceSettings<Handoff>(path, next);
+      void pruneClosedScribeSessions(record).catch(() => undefined);
+      if (pending) removePendingIfCurrent(sessionId, pending);
+      return {};
+    } catch (error) {
+      if (!approvedQueued) {
+        if (controller) await retireProvisional(controller, next).catch(() => undefined);
+        for (const path of pointerPaths) removeHandoffPointer(path, next);
+      }
+      throw error;
+    }
+  }
+  async function approvePending(ctx: ExtensionContext, sessionRecord: string, latest: Handoff | undefined,
+    handoff: Handoff | undefined, pending: PendingHandoff, signal: AbortSignal | undefined,
+    update?: (message: string) => void) {
+    const sessionId = ctx.sessionManager.getSessionId();
+    const record = pending.target.repository
+      ? join(parentDir(sessionRecord), "repo-" + pending.target.repository + ".json")
+      : sessionRecord;
+    const releaseLocks = acquireHandoffLocks([pendingHandoffRecord(sessionId, pending.target.root), record]);
+    try {
+      if (!ctx.hasUI) throw new Error("Delegation requires the Pi Web or terminal approval dialog.");
+      const current = readPendingHandoff(sessionId, pending.target.root);
+      if (!current || current.version !== 1 || current.id !== pending.id ||
+          JSON.stringify(current) !== JSON.stringify(pending)) {
+        throw new Error("The pending proposal changed or was discarded. Check status before approving.");
+      }
+      const first = await validatePendingForApproval(ctx, current, [latest, handoff, readSettings<Handoff>(record)]);
+      const preview = handoffPreview(current.target.root, current.target.checkout !== undefined,
+        current.target.checkout?.branch ?? null, current.description, current.artifacts,
+        first.referenceRoots, first.implementation);
+      const approved = await ctx.ui.confirm("Hand off to Scribe", preview, { signal, ...dialog });
+      if (!approved) return declinedPending(current);
+      signal?.throwIfAborted();
+      const confirmed = readPendingHandoff(sessionId, pending.target.root);
+      if (!confirmed || confirmed.version !== 1 || confirmed.id !== current.id ||
+          JSON.stringify(confirmed) !== JSON.stringify(current)) {
+        throw new Error("The pending proposal changed or was discarded. Check status before approving.");
+      }
+      const second = await validatePendingForApproval(ctx, confirmed,
+        [readSettings<Handoff>(sessionRecord), readSettings<Handoff>(record), latest, handoff]);
+      const settings = {
+        settingsFile: current.target.repository
+          ? repoSettings(second.source?.common ?? second.root)
+          : project?.settingsFile ?? repoSettings(second.source?.common ?? second.root),
+        scribeImage: project?.scribeImage,
+      };
+      const next = newHandoff(record, second.root, current.id, settings);
+      if (second.source) next.checkout = { common: second.source.common, branch: second.branch ?? null };
+      const started = await startApprovedHandoff({
+        ctx, sessionId, sessionRecord, record, next, implementation: second.implementation,
+        message: current.description, artifacts: current.artifacts, referenceRoots: second.referenceRoots,
+        source: second.source, signal, update, pending: current,
+      });
+      if (started.draft) return started.draft;
+      return await handoffStatus(ctx, next, true, signal, update);
+    } finally {
+      releaseLocks();
+    }
+  }
   registerNomeGit(pi, () => active);
   pi.on("session_start", async (_event, ctx) => {
     project = undefined;
@@ -463,6 +762,9 @@ export function registerNome(pi: ExtensionAPI) {
       "Make small, well-scoped changes directly when the user asks you to do the work, such as a documentation update or a simple fix. Use edit or write, verify the result, and report it in chat. If the user says to do it yourself, do not delegate or retry a declined handoff. " +
       "For larger changes, or when the user explicitly asks for Scribe, use nome delegate with a change id, the plan summary, and complete OpenSpec proposal.md, design.md, " +
       "tasks.md and specs/<capability>/spec.md. Nome asks for approval once and starts Scribe from a private snapshot of the current files. " +
+      "If that approval dialog is missed or dismissed, the exact proposal stays pending for this chat and repository without creating a snapshot or starting Scribe. " +
+      "Use nome status to see the pending change ID and target; reopen the same approval with nome approve using that change ID (and repository when it targets a sibling repository), or discard it with nome cancel. " +
+      "Do not resubmit the proposal to reopen it. Separate chats keep independent pending proposals. " +
       "Keep cross-repository work in this chat. Use nome workspace to list repositories. Set repository and branch for a sibling delegate or draft, and references for read-only companion source. Use repository on later actions for that target. Preview with the project development commands. " +
       "Inspect CI, Dockerfiles and test scripts to choose checks for the plan. For a new repo, pass testSetup when automatic npm unit checks are unsuitable. " +
       "Use localhost/nome-pi:2 for compatible Node projects. Set setup to npm-ci if a root package-lock.json supplies dependencies. " +
@@ -541,11 +843,11 @@ export function registerNome(pi: ExtensionAPI) {
     },
   });
   pi.registerTool({
-    name: "nome", label: "Nome workflow", description: "Start an approved implementation handoff to Scribe, check status, inspect candidate files or diffs, and review results. For planning requests, reply in chat without delegating.",
+    name: "nome", label: "Nome workflow", description: "Start an approved implementation handoff to Scribe, check status or pending approvals, reopen or discard a saved handoff, inspect candidate files or diffs, and review results. For planning requests, reply in chat without delegating.",
     defaultActive: false,
     parameters: Type.Object({
       action: Type.Union(["workspace", "delegate", "status", "review", "resume", "cancel", "inspect", "draft", "revise", "approve", "integrate"].map(action => Type.Literal(action))),
-      id: Type.Optional(Type.String({ description: "Omit for status of the current Scribe workflow. Required for other actions." })),
+      id: Type.Optional(Type.String({ description: "Omit for status of the current Scribe workflow or pending proposal. Required for other actions; approve and cancel use a pending proposal's change ID to reopen or discard it." })),
       repository: Type.Optional(Type.String({ description: "Target Git repository name in this workspace." })),
       branch: Type.Optional(Type.String({ description: "Expected checked-out target branch." })),
       references: Type.Optional(Type.Array(Type.String({ description: "Sibling repo to read at HEAD under /references." }))),
@@ -569,7 +871,8 @@ export function registerNome(pi: ExtensionAPI) {
       const update = onUpdate && ((message: string) =>
         onUpdate({ content: [{ type: "text", text: progressRepo && message.startsWith("Scribe ·") ? message.replace("Scribe ·", "Scribe · " + progressRepo + " ·") : message }], details: undefined }));
       if (!active || (project?.legacy && !ctx.isProjectTrusted())) throw new Error("Run /nome in this coding folder first.");
-      const sessionRecord = handoffRecord(ctx.sessionManager.getSessionId());
+      const sessionId = ctx.sessionManager.getSessionId();
+      const sessionRecord = handoffRecord(sessionId);
       const roots = input.action === "workspace" || input.repository || input.references?.length
         ? await workspace(ctx.cwd) : new Map<string, string>();
       if (input.action === "workspace") return output(await Promise.all([...roots].map(async ([repository, root]) => ({
@@ -582,7 +885,92 @@ export function registerNome(pi: ExtensionAPI) {
       const handoff = readSettings<Handoff>(record) ?? (selected === latest?.root ? latest : undefined);
       if (!progressRepo && handoff && handoff.root !== ctx.cwd) progressRepo = basename(handoff.root);
       const target = selected || ctx.cwd;
-      const references = [...new Set<string>(input.references ?? [])].map(name => {
+      const pendingRoot = input.action === "status" || input.action === "approve" || input.action === "cancel"
+        ? await canonicalTarget(ctx.cwd, selected) : undefined;
+      const pending = pendingRoot ? readPendingHandoff(sessionId, pendingRoot) : undefined;
+      const sessionPending = input.action === "status" || input.action === "approve" || input.action === "cancel"
+        ? listPendingHandoffs(sessionId) : [];
+      if (input.action === "status") {
+        const qualified = !!selected;
+        const pendingList = qualified ? (pending ? [pending] : []) : sessionPending;
+        if (id) {
+          if (pending && id === pending.id) {
+            if (handoff && !handoffResult(handoff)) {
+              const active = await handoffStatus(ctx, handoff, false, signal);
+              return output({
+                ...active,
+                pending: pendingSummary(pending),
+                pendingProposals: pendingList.map(pendingSummary),
+              });
+            }
+            return output(pendingStatus(pending));
+          }
+          if (!qualified && !pending) {
+            const matches = sessionPending.filter(item => item.id === id);
+            if (matches.length === 1) return output(pendingStatus(matches[0]));
+            if (matches.length > 1) {
+              return output({
+                scribe: "awaiting-approval",
+                ambiguous: true,
+                pendingProposals: matches.map(pendingSummary),
+                next: "Multiple pending proposals use this change ID. Use repository to select one.",
+              });
+            }
+          }
+        } else if (handoff && !handoffResult(handoff)) {
+          const active = await handoffStatus(ctx, handoff, false, signal);
+          if (!pendingList.length) return output(active);
+          return output({
+            ...active,
+            ...(pendingList.length > 1 ? { ambiguous: true } : {}),
+            ...(pending ? { pending: pendingSummary(pending) } : {}),
+            pendingProposals: pendingList.map(pendingSummary),
+          });
+        } else if (qualified) {
+          if (pending) return output(pendingStatus(pending));
+        } else if (pending) {
+          const summary = pendingStatus(pending);
+          if (pendingList.length) return output({ ...summary, pendingProposals: pendingList.map(pendingSummary) });
+          return output(summary);
+        } else if (pendingList.length === 1) {
+          return output({ ...pendingStatus(pendingList[0]), pendingProposals: pendingList.map(pendingSummary) });
+        } else if (pendingList.length > 1) {
+          return output({
+            scribe: "awaiting-approval",
+            ambiguous: true,
+            pendingProposals: pendingList.map(pendingSummary),
+            next: "Multiple pending proposals are saved in this chat. Use nome status, approve, or cancel with repository to select one.",
+          });
+        }
+      }
+      if ((input.action === "cancel" || input.action === "approve") && !pending && !selected && id) {
+        const matches = sessionPending.filter(item => item.id === id);
+        if (matches.length > 1) throw new Error(`Multiple pending proposals use change ID ${id}. Specify repository.`);
+        if (matches.length === 1 && matches[0].target.root !== pendingRoot) {
+          const match = matches[0];
+          throw new Error(`Pending proposal ${match.id} targets ${match.target.root}. Retry with repository ${match.target.repository ?? basename(match.target.root)}.`);
+        }
+      }
+      if (pending && input.action === "cancel" && pending.id === id) {
+        const pendingRecordPath = pendingHandoffRecord(sessionId, pending.target.root);
+        const recordForPending = pending.target.repository
+          ? join(parentDir(sessionRecord), "repo-" + pending.target.repository + ".json") : sessionRecord;
+        if ([pendingRecordPath, recordForPending].some(key => handoffsStarting.has(key))) {
+          throw new Error("A handoff is already starting in this chat.");
+        }
+        const current = readPendingHandoff(sessionId, pending.target.root);
+        if (!current || current.version !== 1 || current.id !== pending.id ||
+            JSON.stringify(current) !== JSON.stringify(pending)) {
+          throw new Error("The pending proposal changed. Check status before discarding.");
+        }
+        removePendingHandoff(sessionId, pending.target.root);
+        return output({ discarded: true, id: pending.id, target: pending.target.root });
+      }
+      if (pending && input.action === "approve" && pending.id === id) {
+        return output(await approvePending(ctx, sessionRecord, latest, handoff, pending, signal, update));
+      }
+      const referenceNames = [...new Set<string>(input.references ?? [])];
+      const references = referenceNames.map(name => {
         const root = roots.get(name);
         if (!root || root === target) throw new Error("Choose a sibling repository as a reference.");
         return root;
@@ -609,18 +997,11 @@ export function registerNome(pi: ExtensionAPI) {
         if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(id) || !input.message || !input.artifacts) {
           throw new Error("Include a change ID, plan summary, and the complete OpenSpec artifacts.");
         }
-        if (handoffsStarting.has(record)) throw new Error("A handoff is already starting in this chat.");
-        handoffsStarting.add(record);
+        const releaseRecord = acquireHandoffLocks([record]);
+        let releasePending: (() => void) | undefined;
         let next: Handoff;
         try {
-          for (const existing of new Set([latest, handoff])) {
-            if (!existing || handoffResult(existing)) continue;
-            const previous = await getController(ctx, existing.project, existing.state);
-            const revision: Revision = await previous.api.workflow.get(previous.api.repo, existing.id);
-            if (["queued", "running", "approval"].includes(revision.state.phase) || (existing.root === (selected || ctx.cwd) && revision.state.phase === "paused" && existing.id !== id)) {
-              throw new Error("A handoff is already in progress. Check its status before starting another.");
-            }
-          }
+          await assertNoActiveHandoff(ctx, [latest, handoff], selected || ctx.cwd, id);
           if (!ctx.hasUI) throw new Error("Delegation requires the Pi Web or terminal approval dialog.");
           const cwd = await realpath(target);
           const source = await discoverRepo(cwd);
@@ -629,30 +1010,49 @@ export function registerNome(pi: ExtensionAPI) {
           if (expectedBranch && expectedBranch !== branch) {
             throw new Error(`Open a working folder on ${expectedBranch} before delegating changes to that branch.`);
           }
+          releasePending = acquireHandoffLocks([pendingHandoffRecord(sessionId, root)]);
+          await assertNoActiveHandoff(ctx, [readSettings(sessionRecord), readSettings(record)], root, id);
           const settings = { settingsFile: selected ? repoSettings(source!.common) : project?.settingsFile ?? repoSettings(source?.common ?? root), scribeImage: project?.scribeImage };
           next = newHandoff(record, root, id, settings);
           if (source) next.checkout = { common: source.common, branch: branch ?? null };
           const implementation = await implementationSettings(ctx, { ...next.project, legacy: selected ? undefined : project?.legacy }, next.state, id, input.testSetup, root);
-          const preview = `${root}${source ? "\nBranch " + (branch ?? "(detached HEAD)") : ""}\n\n${input.message}\n\n${input.artifacts["proposal.md"] ?? ""}\n\n${input.artifacts["tasks.md"] ?? ""}`;
-          const approved = await ctx.ui.confirm("Hand off to Scribe",
-            preview + (references.length ? "\nRead-only references at HEAD: " + references.map(root => basename(root)).join(", ") : "") + describeChecks(implementation) + "\n\nAfter the checks and review pass, the edits will be applied to this folder as unstaged changes.", { signal, ...dialog });
-          if (!approved) return output({ approved: false });
+          const referenceIdentities = await Promise.all(referenceNames.map((name, index) => referenceIdentity(name, references[index])));
+          const pending: PendingHandoff = {
+            version: 1,
+            id,
+            description: input.message,
+            artifacts: { ...input.artifacts },
+            target: {
+              root,
+              ...(selected ? { repository: input.repository } : {}),
+              ...(source ? { checkout: { common: source.common, branch: branch ?? null } } : {}),
+            },
+            references: referenceNames,
+            referenceIdentities,
+            checkProfile: implementation,
+            timestamp: new Date().toISOString(),
+          };
+          savePendingHandoff(sessionId, pending);
+          const preview = handoffPreview(root, !!source, branch ?? null, input.message, input.artifacts, references, implementation);
+          const approved = await ctx.ui.confirm("Hand off to Scribe", preview, { signal, ...dialog });
+          if (!approved) return output(declinedPending(pending));
           signal?.throwIfAborted();
-          const controller = await getController(ctx, next.project, next.state, async () => { await snapshotHandoff(next, source); await snapshotReferences(next.state, references); });
-          const { workflow, repo } = controller.api;
-          controller.discussion.set(id, { message: input.message, artifacts: input.artifacts });
-          await workflow.action(repo, { type: "create", id, message: input.message });
-          saveSettings<Handoff>(join(parentDir(sessionRecord), "repo-" + basename(root) + ".json"), next);
-          saveSettings<Handoff>(sessionRecord, next);
-          void pruneClosedScribeSessions(record).catch(() => undefined);
-          const draft = await waitForChange(controller, id, signal, revision => ["queued", "running"].includes(revision.state.phase), update);
-          if (draft.state.phase !== "draft") return output(draft);
-          signal?.throwIfAborted();
-          saveSettings(runSettings(next.state, id), implementation);
-          await workflow.action({ ...repo, checks: implementation.checks, testImage: implementation.testImage, setup: implementation.setup },
-            { type: "approve", id, expected: draft.oid });
+          const currentPending = readPendingHandoff(sessionId, root);
+          if (!currentPending || currentPending.version !== 1 || currentPending.id !== pending.id ||
+              JSON.stringify(currentPending) !== JSON.stringify(pending)) {
+            throw new Error("The pending proposal changed. Check status before approving.");
+          }
+          const second = await validatePendingForApproval(ctx, currentPending,
+            [readSettings<Handoff>(sessionRecord), readSettings<Handoff>(record), latest, handoff]);
+          const started = await startApprovedHandoff({
+            ctx, sessionId, sessionRecord, record, next, implementation: second.implementation,
+            message: input.message, artifacts: input.artifacts, referenceRoots: second.referenceRoots,
+            source: second.source, signal, update, pending,
+          });
+          if (started.draft) return output(started.draft);
         } finally {
-          handoffsStarting.delete(record);
+          releasePending?.();
+          releaseRecord();
         }
         return output(await handoffStatus(ctx, next, true, signal, update));
       }
