@@ -1,0 +1,18 @@
+## Context
+
+`PodmanRunner.checks` handles Podman status 125 as setup failure but presently treats nested npm shell `not found` errors as ordinary check failures, which route to implementation. The Dec 25 incident was five npm scripts returning 127 without `npm-ci`. The Pi extension currently ignores explicit resume testSetup when pinned settings exist and its repository test editor drops `setup`. Pi handoff status uses Workflow.detail (full diff and accumulated artifacts) and truncates serialized tool text. A candidate is stored in a private Git repo until review passes.
+
+## Goals / Non-Goals
+
+Stop wasting Scribe attempts on confirmed setup failures without masking genuine source/test regressions. Return short status and review evidence with direct inspection of the exact candidate. No usage logging or automatic completion repair, no Promik configuration changes or deployment. Preserve approval and stale-revision protections. Keep legacy/web full-detail behavior unless required by the shared check fix.
+
+## Decisions
+
+- Use a distinct check setup failure path. Keep the candidate and `test` step to permit retry without another implementation or correction increment. Cover the observed missing declared local npm script binary with absent dependency setup, as well as provable container startup/missing runner binary failures. Do not blanket-classify 126/127 or grep `not found` indiscriminately: a candidate script can invoke a nonexistent command. Constrain missing dependency recognition using actual check diagnostics and declared tooling; keep ordinary test failures and unrecognized failures on the existing path. Present actionable, bounded diagnostics.
+- Allow explicitly supplied validated testSetup to override the handoff's pin only when resuming the paused check step for an infrastructure failure, with no unsolicited change to normal resume behavior or repository defaults; retry without findings stays at checks. Keep npm lockfile validation and dependency-input approval rules. Preserve npm-ci when editing saved repository checks and offer an explicit choice of npm-ci vs a prepared image so users can correct the setup without manual state edits.
+- For modern Pi handoffs, return status/step, revision, review availability, short latest implementation summary and latest check status when available, and bounded changed path metadata; no full diff, cumulative review.md, or execution log by default (including final success status shown to the model). Preserve conflict/patch information. Bound fields before JSON.stringify so the text is valid JSON. Do not mutate the user checkout to expose candidate files.
+- Add a small read-only inspection action in the Pi extension, advertised to Nomarch, for candidate file slices and on-demand path-scoped diff (bounded, with pagination or a continuation indicator). Bind selection to the current handoff and explicit candidate revision, reject stale revisions, and restrict paths to literal repo-relative files and the selected private Git tree. Never follow host paths, symlinks, revision expressions, pathspec magic, or options. Use existing Git plumbing with untrusted names handled as literal inputs. Report removed files through their diff. Keep the review verdict bound to the reviewed revision. Update the Pi review test to inspect before approving without flooding the tool output.
+
+## Risks / Trade-Offs
+
+False infrastructure classification can hide a regression; prefer conservative matching with focused tests. Compact summaries are navigation aids, not a substitute for reading changed code and check evidence. If tool action shape changes, ensure registered schema and help match implementation.

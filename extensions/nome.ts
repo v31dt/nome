@@ -10,6 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { registerNomeGit } from "./nome-git.ts";
+import { inspectCandidate } from "./nome-inspect.ts";
 import { handoffRecord, handoffResult, newHandoff, publishHandoff, snapshotHandoff, type Handoff } from "./nome-handoff.ts";
 import {
   branchRevision, createTarget, currentBranch, discoverRepo, findBranchRevision, localBranches, managedProject, privateBranch,
@@ -37,7 +38,7 @@ type RunSettings = TestSettings & { scribe: ModelChoice; thinking: string };
 function scribeEffort(value?: string) {
   return value && efforts.includes(value) ? value : "high";
 }
-type Revision = { oid: string; state: { id: string; base: string; phase: string; step?: string; error?: string; corrections?: number; partialWork?: boolean } };
+type Revision = { oid: string; state: { id: string; base: string; phase: string; step?: string; error?: string; corrections?: number; partialWork?: boolean; infrastructureFailure?: boolean } };
 type Answer = Record<string, unknown>;
 type Review = { id: string; oid: string; reply: (answer: Answer) => void };
 type Controller = {
@@ -51,6 +52,39 @@ const controllers = storage[Symbol.for("alexandria.nome.projects")] ??= new Map(
 const handoffsStarting = new Set<string>();
 const validArgv = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0 &&
   value.every(arg => typeof arg === "string" && arg.length && !arg.includes("\0"));
+
+function trimDetails(value: unknown, stringLimit: number, arrayLimit: number): unknown {
+  if (typeof value === "string") {
+    return value.length <= stringLimit ? value : value.slice(0, stringLimit) + "…[truncated]";
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, arrayLimit).map(item => trimDetails(item, stringLimit, arrayLimit));
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .map(([key, item]) => [key, trimDetails(item, stringLimit, arrayLimit)]));
+  }
+  return value;
+}
+
+function output(details: unknown) {
+  const max = 170_000;
+  let stringLimit = 160_000;
+  let arrayLimit = 500;
+  let trimmed = details;
+  let text = JSON.stringify(trimmed);
+  for (let attempt = 0; attempt < 16 && text.length > max && stringLimit > 32; attempt++) {
+    stringLimit = Math.max(32, Math.floor(stringLimit / 2));
+    arrayLimit = Math.max(10, Math.floor(arrayLimit / 2));
+    trimmed = trimDetails(details, stringLimit, arrayLimit);
+    text = JSON.stringify(trimmed);
+  }
+  if (text.length > max) {
+    trimmed = { truncated: true };
+    text = JSON.stringify(trimmed);
+  }
+  return { content: [{ type: "text" as const, text }], details: trimmed };
+}
 
 type PiModel = Awaited<ReturnType<ExtensionContext["modelRegistry"]["getAvailable"]>>[number];
 
@@ -118,10 +152,17 @@ async function pickTests(ctx: ExtensionContext, previous?: TestSettings): Promis
   if (image === undefined) return;
   const testImage = image.trim() || previous?.testImage;
   if (!testImage || /^-|\s/.test(testImage)) throw new Error("Enter a local container image name.");
-  return { checks: [command, ...(previous?.checks.slice(1) ?? [])], testImage };
+  const setupChoice = await ctx.ui.select("Dependency setup: prepared image or npm-ci", [
+    "Prepared image (dependencies already installed)",
+    "npm-ci (download locked dependencies)",
+  ], dialog);
+  const setup = setupChoice === undefined
+    ? previous?.setup
+    : String(setupChoice).toLowerCase().includes("npm") ? "npm-ci" : undefined;
+  return { checks: [command, ...(previous?.checks.slice(1) ?? [])], testImage, ...(setup ? { setup } : {}) };
 }
 
-async function implementationSettings(ctx: ExtensionContext, project: SessionProject, state: string, id: string, proposed?: TestSettings, root = project.source?.root) {
+async function implementationSettings(ctx: ExtensionContext, project: SessionProject, state: string, id: string, proposed?: TestSettings, root = project.source?.root, allowOverride = false) {
   const path = runSettings(state, id);
   const pinned = readSettings<RunSettings>(path);
   const settings = sharedScribe();
@@ -131,7 +172,9 @@ async function implementationSettings(ctx: ExtensionContext, project: SessionPro
   const model = findModel(settings.scribe);
   if (!model) throw new Error("Choose an available Scribe model in /nome-config before starting implementation.");
   requirePodman();
-  const configured = pinned ?? repoTests ?? proposed ?? (root && await discoverTests(root));
+  const configured = allowOverride && proposed
+    ? proposed
+    : pinned ?? repoTests ?? proposed ?? (root && await discoverTests(root));
   const tests = !pinned && configured && configured.setup === "npm-ci" && configured.testImage === "localhost/nome-pi:1"
     ? { ...configured, testImage: "localhost/nome-pi:2" }
     : configured;
@@ -139,7 +182,7 @@ async function implementationSettings(ctx: ExtensionContext, project: SessionPro
     throw new Error("No saved or inferred test setup. Inspect CI and the project scripts, then retry with testSetup. Explain any missing runtime or service.");
   }
   if (!validTestSettings(tests)) throw new Error("Provide a local image name and at least one test command.");
-  if (!pinned && !repoTests && proposed?.setup === "npm-ci" && root && !existsSync(join(root, "package-lock.json"))) {
+  if (tests.setup === "npm-ci" && root && !existsSync(join(root, "package-lock.json"))) {
     throw new Error("The npm dependency setup needs a package-lock.json in the project root.");
   }
   try {
@@ -356,14 +399,13 @@ async function handoffStatus(ctx: ExtensionContext, handoff: Handoff, wait: bool
     ? await waitForChange(controller, id, signal, item =>
       ["queued", "running"].includes(item.state.phase) && controller.review?.oid !== item.oid, update)
     : await workflow.get(repo, id);
-  if (revision.state.phase === "approval" && !signal?.aborted) {
-    const detail = await workflow.detail(repo, id);
-    return publishHandoff(handoff, revision.state.base, revision.oid, detail.artifacts["review.md"] ?? "");
+  const compact = await workflow.summary(repo, id);
+  if (compact.state.phase === "approval" && !signal?.aborted) {
+    return publishHandoff(handoff, compact.state.base, compact.oid, compact.latestReview ?? "", {
+      summary: compact.summary, latestCheck: compact.checks,
+    });
   }
-  if (controller.review?.oid === revision.oid || revision.state.phase === "paused") {
-    return { ...await workflow.detail(repo, id), reviewRequested: controller.review?.oid === revision.oid };
-  }
-  return revision;
+  return { ...compact, reviewRequested: controller.review?.oid === compact.oid };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -431,6 +473,7 @@ export function registerNome(pi: ExtensionAPI) {
       "Never push through Bash or any other route. When the user explicitly asks you to push, use only the git push tool and wait for its approval dialog. " +
       "When asked to ping Scribe or check its progress, use nome status without an id. " +
       "For a paused handoff, use resume with findings to send corrections to Scribe, or resume without findings to retry the paused step. Inspect the candidate diff and check results, then submit nome review using the candidate revision. " +
+      "Use nome inspect with the current candidate revision and a literal repository-relative path to read a bounded file slice or path-scoped diff from the private candidate without touching the working folder. Pass kind file or diff and offset/limit, following nextOffset for continuation; stale revisions are rejected. " +
       "Give actionable feedback when changes are needed. Nome reruns Scribe and the checks before your next review. " +
       "After a passing review, Nome applies the result to the working folder as unstaged changes. Report the result and checks, or explain what blocked it. " +
       "The draft, approve and integrate actions are for workflows already started under the older process.";
@@ -498,10 +541,10 @@ export function registerNome(pi: ExtensionAPI) {
     },
   });
   pi.registerTool({
-    name: "nome", label: "Nome workflow", description: "Start an approved implementation handoff to Scribe, check status, and review results. For planning requests, reply in chat without delegating.",
+    name: "nome", label: "Nome workflow", description: "Start an approved implementation handoff to Scribe, check status, inspect candidate files or diffs, and review results. For planning requests, reply in chat without delegating.",
     defaultActive: false,
     parameters: Type.Object({
-      action: Type.Union(["workspace", "delegate", "status", "review", "resume", "cancel", "draft", "revise", "approve", "integrate"].map(action => Type.Literal(action))),
+      action: Type.Union(["workspace", "delegate", "status", "review", "resume", "cancel", "inspect", "draft", "revise", "approve", "integrate"].map(action => Type.Literal(action))),
       id: Type.Optional(Type.String({ description: "Omit for status of the current Scribe workflow. Required for other actions." })),
       repository: Type.Optional(Type.String({ description: "Target Git repository name in this workspace." })),
       branch: Type.Optional(Type.String({ description: "Expected checked-out target branch." })),
@@ -514,11 +557,14 @@ export function registerNome(pi: ExtensionAPI) {
       })),
       artifacts: Type.Optional(Type.Record(Type.String(), Type.String())),
       verdict: Type.Optional(Type.Union([Type.Literal("pass"), Type.Literal("changes")])), findings: Type.Optional(Type.String()),
+      path: Type.Optional(Type.String({ description: "Repository-relative candidate file path for inspect." })),
+      kind: Type.Optional(Type.Union([Type.Literal("file"), Type.Literal("diff")])),
+      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Character offset for a bounded slice." })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20000, description: "Maximum characters to return." })),
     }),
     async execute(_id, input, signal, onUpdate, ctx) {
       const id = input.id?.trim() ?? "";
       if (!id && input.action !== "status" && input.action !== "workspace") throw new Error("Provide the Nome change ID.");
-      const output = (details: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(details).slice(0, 180_000) }], details });
       let progressRepo = input.repository ?? "";
       const update = onUpdate && ((message: string) =>
         onUpdate({ content: [{ type: "text", text: progressRepo && message.startsWith("Scribe ·") ? message.replace("Scribe ·", "Scribe · " + progressRepo + " ·") : message }], details: undefined }));
@@ -542,6 +588,23 @@ export function registerNome(pi: ExtensionAPI) {
         return root;
       });
       const expectedBranch = input.branch ?? (selected ? undefined : requestedBranch);
+      if (input.action === "inspect") {
+        if (!handoff || (id && id !== handoff.id)) throw new Error("Inspect requires the current handoff and its change ID.");
+        const expected = input.expected;
+        if (!expected || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(expected)) {
+          throw new Error("Provide the current candidate revision.");
+        }
+        const controller = await getController(ctx, handoff.project, handoff.state);
+        const { workflow, repo } = controller.api;
+        const revision: Revision = await workflow.get(repo, id);
+        if (revision.oid !== expected) {
+          throw new Error("The candidate revision changed. Read the current status before inspecting.");
+        }
+        const result = await inspectCandidate(repo.path, revision.oid, revision.state.base, {
+          path: input.path, kind: input.kind, offset: input.offset, limit: input.limit,
+        });
+        return output(result);
+      }
       if (input.action === "delegate") {
         if (!/^[a-z0-9][a-z0-9-]{0,79}$/.test(id) || !input.message || !input.artifacts) {
           throw new Error("Include a change ID, plan summary, and the complete OpenSpec artifacts.");
@@ -602,8 +665,12 @@ export function registerNome(pi: ExtensionAPI) {
           const { workflow, repo } = controller.api;
           if (input.action === "review" && (controller.review || input.verdict !== "changes")) {
             const review = controller.review;
-            if (!review || review.oid !== input.expected || !input.verdict || !input.findings) {
+            if (!review || review.id !== id || review.oid !== input.expected || !input.verdict || !input.findings) {
               throw new Error("Review must name the current candidate revision and include a verdict and findings.");
+            }
+            const currentRevision: Revision = await workflow.get(repo, id);
+            if (currentRevision.oid !== input.expected) {
+              throw new Error("The candidate revision changed. Read the current status before reviewing.");
             }
             review.reply({ verdict: input.verdict, findings: input.findings });
             return output(await handoffStatus(ctx, handoff, true, signal, update));
@@ -615,7 +682,8 @@ export function registerNome(pi: ExtensionAPI) {
           const feedback = input.findings?.trim() || input.message?.trim();
           if (input.action !== "resume" && !feedback) throw new Error("Provide the corrections for Scribe.");
           if (input.action === "revise" && input.artifacts) throw new Error("Delegate the revised scope for approval.");
-          const implementation = await implementationSettings(ctx, handoff.project, handoff.state, id, input.testSetup, handoff.root);
+          const repair = input.action === "resume" && !feedback && revision.state.step === "test" && revision.state.infrastructureFailure === true;
+          const implementation = await implementationSettings(ctx, handoff.project, handoff.state, id, input.testSetup, handoff.root, repair);
           saveSettings(runSettings(handoff.state, id), implementation);
           await workflow.action({ ...repo, checks: implementation.checks, testImage: implementation.testImage, setup: implementation.setup },
             { type: "resume", id, expected: input.expected, message: feedback });
@@ -700,7 +768,9 @@ export function registerNome(pi: ExtensionAPI) {
         const revision: Revision = await workflow.get(repo, id);
         if (revision.oid !== input.expected || revision.state.phase !== "paused") throw new Error("Read the current paused revision first.");
         if (revision.state.step === "discuss") throw new Error("Submit the proposal and specs again using nome revise.");
-        implementation = await implementationSettings(ctx, current, stateDir, id, input.testSetup);
+        const feedback = input.findings?.trim() || input.message?.trim();
+        const repair = !feedback && revision.state.step === "test" && revision.state.infrastructureFailure === true;
+        implementation = await implementationSettings(ctx, current, stateDir, id, input.testSetup, undefined, repair);
       }
       const drafting = input.action === "draft" || input.action === "revise";
       if (drafting) {

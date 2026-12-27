@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -186,6 +186,156 @@ test('an npm setup failure pauses verification without consuming a correction', 
   assert.equal(paused.state.step, 'test');
   assert.equal(paused.state.corrections, 1);
   await workflow.action(one, { type: 'resume', id, expected: paused.oid });
+  const approval = await waitFor(workflow, one, id, 'approval');
+  assert.equal(approval.state.corrections, 1);
+  assert.equal(workers, 2);
+});
+
+test('classifies only confirmed missing declared npm script tools as setup failures', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'nome-check-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'work');
+  await mkdir(dir);
+  const manifest = (scripts: Record<string, string>, dependencies: Record<string, string> = { typescript: '^5.0.0' }) =>
+    JSON.stringify({ scripts, devDependencies: dependencies });
+  await writeFile(join(dir, 'package.json'), manifest({ check: 'tsc --noEmit', test: 'node --test' }));
+  const runner = new PodmanRunner({ stateDir: join(root, 'state'), timeoutMs: 2000 } as Config);
+  const signal = new AbortController().signal;
+  const repo: Repository = { id: 'fixture', path: dir, target: 'main', testImage: 'fixture', checks: [['npm', 'run', 'check']] };
+  let result = { code: 0, stdout: '', stderr: '' };
+  runner.execute = async () => result;
+  const check = async (value: typeof result, target: Repository = repo, directory = dir) => {
+    result = value;
+    return runner.checks(target, directory, signal);
+  };
+
+  const missing = await check({ code: 127, stdout: '', stderr: 'sh: 1: tsc: not found\n' });
+  assert.equal(missing.passed, false);
+  assert.match(missing.setupFailure ?? '', /tsc/);
+  assert.match(missing.report, /exit 127/);
+
+  const regression = await check({ code: 1, stdout: 'not ok 1 - failing test', stderr: 'sh: 1: tsc: not found\n' });
+  assert.equal(regression.passed, false);
+  assert.equal(regression.setupFailure, undefined);
+
+  const printed = await check({ code: 127, stdout: 'sh: 1: tsc: not found\n', stderr: '' });
+  assert.equal(printed.setupFailure, undefined);
+
+  await writeFile(join(dir, 'package.json'), manifest({ check: 'echo "sh: 1: tsc: not found" >&2; exit 127' }));
+  const misleading = await check({ code: 127, stdout: '', stderr: 'sh: 1: tsc: not found\n' });
+  assert.equal(misleading.setupFailure, undefined);
+
+  await writeFile(join(dir, 'package.json'), manifest({ check: 'mystery' }));
+  const unknown = await check({ code: 127, stdout: '', stderr: 'sh: 1: mystery: not found\n' });
+  assert.equal(unknown.setupFailure, undefined);
+
+  const realManifest = join(root, 'manifest.json');
+  await writeFile(realManifest, manifest({ check: 'tsc --noEmit' }));
+  await rm(join(dir, 'package.json'));
+  await symlink(realManifest, join(dir, 'package.json'));
+  const linkedManifest = await check({ code: 127, stdout: '', stderr: 'sh: 1: tsc: not found\n' });
+  assert.equal(linkedManifest.setupFailure, undefined);
+  await rm(join(dir, 'package.json'));
+
+  await writeFile(join(dir, 'package.json'), manifest({ check: 'foo-bin' }, { 'foo-pkg': '^1.0.0' }));
+  const realLock = join(root, 'lock.json');
+  await writeFile(realLock, JSON.stringify({ lockfileVersion: 3, packages: {
+    '': {}, 'node_modules/foo-pkg': { bin: { 'foo-bin': 'bin/foo-bin.js' } },
+  } }));
+  await symlink(realLock, join(dir, 'package-lock.json'));
+  const linkedLock = await check({ code: 127, stdout: '', stderr: 'sh: 1: foo-bin: not found\n' });
+  assert.equal(linkedLock.setupFailure, undefined);
+  await rm(join(dir, 'package-lock.json'));
+  await writeFile(join(dir, 'package-lock.json'), await readFile(realLock, 'utf8'));
+  const lockedBin = await check({ code: 127, stdout: '', stderr: 'sh: 1: foo-bin: not found\n' });
+  assert.match(lockedBin.setupFailure ?? '', /foo-bin/);
+
+  await writeFile(join(dir, 'package.json'), manifest({ check: 'tsc --noEmit', test: 'node --test' }));
+  const outputs = [
+    { code: 0, stdout: 'ok', stderr: '' },
+    { code: 127, stdout: '', stderr: 'sh: 1: tsc: not found\n' },
+  ];
+  runner.execute = async () => outputs.shift()!;
+  const crossCommand = await runner.checks({ ...repo, checks: [['npm', 'run', 'check'], ['npm', 'test']] }, dir, signal);
+  assert.equal(crossCommand.passed, false);
+  assert.equal(crossCommand.setupFailure, undefined);
+  runner.execute = async () => result;
+
+  const startup = await check({ code: 125, stdout: '', stderr: 'container startup failed' });
+  assert.match(startup.setupFailure ?? '', /container could not start/);
+  const runnerMissing = await check({ code: 127, stdout: '', stderr: 'exec: "missing-runner": executable file not found in $PATH\n' },
+    { ...repo, checks: [['missing-runner']] });
+  assert.match(runnerMissing.setupFailure ?? '', /missing-runner/);
+});
+
+test('a confirmed check setup failure pauses verification and resumes with repaired setup without rerunning Scribe', async t => {
+  const { config, one } = await fixture(t);
+  let workers = 0;
+  let checks = 0;
+  let seenSetup: string | undefined;
+  const runner: Runner = {
+    async agent(request, dir) {
+      if (request.phase === 'discuss') return blueprint;
+      if (request.phase === 'review') return { verdict: 'pass', findings: 'Verified' };
+      await writeFile(join(dir, 'hello.txt'), 'updated\n');
+      workers++;
+      return { summary: 'Updated file', completed: [1] };
+    },
+    async checks(repo) {
+      seenSetup = repo.setup;
+      checks++;
+      return checks === 1
+        ? { passed: false, report: '"npm run check" → exit 127\nsh: 1: tsc: not found', setupFailure: 'Check setup failed: missing tsc. Choose npm-ci or a prepared image.' }
+        : passing;
+    },
+  };
+  const workflow = new Workflow(config, runner);
+  await workflow.init();
+  t.after(() => workflow.shutdown());
+  const id = 'setup-repair';
+  await workflow.action(one, { type: 'create', id, message: 'Update it' });
+  const draft = await waitFor(workflow, one, id, 'draft');
+  await workflow.action(one, { type: 'approve', id, expected: draft.oid });
+  const paused = await waitFor(workflow, one, id, 'paused');
+  assert.equal(paused.state.step, 'test');
+  assert.equal(paused.state.infrastructureFailure, true);
+  assert.equal(paused.state.corrections, 0);
+  assert.match(paused.state.error ?? '', /Check setup failed/);
+  assert.equal(workers, 1);
+  assert.equal(checks, 1);
+  await workflow.action({ ...one, setup: 'npm-ci' }, { type: 'resume', id, expected: paused.oid });
+  const approval = await waitFor(workflow, one, id, 'approval');
+  assert.equal(approval.state.corrections, 0);
+  assert.equal(workers, 1);
+  assert.equal(checks, 2);
+  assert.equal(seenSetup, 'npm-ci');
+});
+
+test('a combined check report without a structured setup failure stays on the correction path', async t => {
+  const { config, one } = await fixture(t);
+  let workers = 0;
+  let checks = 0;
+  const runner: Runner = {
+    async agent(request, dir) {
+      if (request.phase === 'discuss') return blueprint;
+      if (request.phase === 'review') return { verdict: 'pass', findings: 'Verified' };
+      await writeFile(join(dir, 'hello.txt'), `updated ${++workers}\n`);
+      return { summary: 'Updated file', completed: [1] };
+    },
+    async checks() {
+      checks++;
+      return checks === 1
+        ? { passed: false, report: '["npm", "run", "check"] → exit 127\nsh: 1: tsc: not found' }
+        : passing;
+    },
+  };
+  const workflow = new Workflow(config, runner);
+  await workflow.init();
+  t.after(() => workflow.shutdown());
+  const id = 'combined-report';
+  await workflow.action(one, { type: 'create', id, message: 'Update it' });
+  const draft = await waitFor(workflow, one, id, 'draft');
+  await workflow.action(one, { type: 'approve', id, expected: draft.oid });
   const approval = await waitFor(workflow, one, id, 'approval');
   assert.equal(approval.state.corrections, 1);
   assert.equal(workers, 2);

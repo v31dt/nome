@@ -25,7 +25,7 @@ const local = (root: string, path: string) => lstat(join(root, path)).catch(erro
 
 export type Handoff = { id: string; root: string; state: string; project: Project; checkout?: { common: string; branch: string | null } };
 export type HandoffResult =
-  | { phase: "ready"; files: string[]; checks: string; review: string }
+  | { phase: "ready"; oid?: string; files: string[]; filesTruncated?: boolean; checks: string; review: string; summary?: string; latestCheck?: string }
   | { phase: "conflict"; files?: string[]; patch: string; reason: string };
 
 export const handoffRecord = (sessionId: string) => join(nomeState(), "handoffs", digest(sessionId), "current.json");
@@ -76,10 +76,11 @@ export async function snapshotHandoff(handoff: Handoff, source?: RepoSource) {
 const publishing = new Map<string, Promise<HandoffResult>>();
 const applying = new Map<string, Promise<void>>();
 
-export function publishHandoff(handoff: Handoff, base: string, revision: string, review: string): Promise<HandoffResult> {
+export function publishHandoff(handoff: Handoff, base: string, revision: string, review: string,
+  extra: { summary?: string; latestCheck?: string } = {}): Promise<HandoffResult> {
   const prior = publishing.get(handoff.state);
   if (prior) return prior;
-  const published = (applying.get(handoff.root) ?? Promise.resolve()).then(() => publish(handoff, base, revision, review));
+  const published = (applying.get(handoff.root) ?? Promise.resolve()).then(() => publish(handoff, base, revision, review, extra));
   const done = published.then(() => {}, () => {});
   publishing.set(handoff.state, published);
   applying.set(handoff.root, done);
@@ -89,7 +90,8 @@ export function publishHandoff(handoff: Handoff, base: string, revision: string,
   });
 }
 
-async function publish(handoff: Handoff, base: string, revision: string, review: string): Promise<HandoffResult> {
+async function publish(handoff: Handoff, base: string, revision: string, review: string,
+  extra: { summary?: string; latestCheck?: string } = {}): Promise<HandoffResult> {
   const previous = handoffResult(handoff);
   if (previous) return previous;
   const { root, state, project, id } = handoff;
@@ -127,7 +129,18 @@ async function publish(handoff: Handoff, base: string, revision: string, review:
       return conflict({ reason: (error as { stderr?: string }).stderr?.trim() || "The patch could not be applied to the working folder." });
     }
   }
-  const result = { phase: "ready" as const, files, checks: "passed", review };
+  const clip = (value: string, limit: number) => value.length <= limit ? value : value.slice(0, limit - 1) + "…";
+  const usableFiles = files.filter(file => file.length <= 300);
+  const visibleFiles = usableFiles.slice(0, 100);
+  const filesTruncated = usableFiles.length !== files.length || usableFiles.length > 100;
+  const result = {
+    phase: "ready" as const, oid: revision, files: visibleFiles,
+    ...(filesTruncated ? { filesTruncated: true } : {}),
+    checks: "passed",
+    review: clip(review, 1500),
+    ...(extra.summary ? { summary: clip(extra.summary, 1500) } : {}),
+    ...(extra.latestCheck ? { latestCheck: clip(extra.latestCheck, 2000) } : {}),
+  };
   saveSettings<HandoffResult>(resultFile(handoff), result);
   return result;
 }

@@ -21,12 +21,12 @@ function redactUrl(text: string) {
 
 async function git(root: string, args: string[], signal?: AbortSignal) {
   try {
-    const result = await exec("git", ["--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--literal-pathspecs",
+    const result = await exec("git", ["--no-pager", "--no-optional-locks", "--literal-pathspecs",
       "-C", root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
       env: {
         PATH: process.env.PATH, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
         SSH_AUTH_SOCK: process.env.SSH_AUTH_SOCK, LANG: "C", GIT_TERMINAL_PROMPT: "0",
-        GIT_EDITOR: "false", GIT_SEQUENCE_EDITOR: "false", GIT_ALLOW_PROTOCOL: "file:https:http:ssh",
+        GIT_EDITOR: "false", GIT_SEQUENCE_EDITOR: "false", GIT_ALLOW_PROTOCOL: "file:https:http:ssh", GIT_NO_LAZY_FETCH: "1",
       },
       signal, timeout: 60_000, maxBuffer: 2 * 1024 * 1024,
     });

@@ -142,6 +142,41 @@ export class Workflow {
     return { ...change, artifacts: Object.fromEntries(entries), diff: await this.diff(repo, change) };
   }
 
+  async summary(repo: Repository, id: string) {
+    const change = await this.get(repo, id);
+    const review = await repoGit(repo, ['show', `${change.oid}:${change.path}/review.md`]).catch(() => '');
+    const paths = (await repoGit(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z',
+      change.state.base, change.oid, '--', '.', ':(exclude)openspec'])).split('\0').filter(Boolean);
+    const maxPaths = 100;
+    const maxPathLength = 300;
+    const usablePaths = paths.filter(path => path.length <= maxPathLength);
+    const files = usablePaths.slice(0, maxPaths);
+    const filesTruncated = usablePaths.length !== paths.length || usablePaths.length > maxPaths;
+    const sections = review.split(/^## /m).slice(1);
+    const content = (section: string | undefined) => section?.split('\n').slice(1).join('\n').trim() ?? '';
+    const lastScribe = sections.filter(section => /^scribe\s*$/m.test(section.split('\n', 1)[0])).at(-1);
+    const lastChecks = sections.filter(section => /^Checks at [a-f0-9]+\s*$/m.test(section.split('\n', 1)[0])).at(-1);
+    const lastReview = sections.filter(section => /^Nomarch at [a-f0-9]+\s*$/m.test(section.split('\n', 1)[0])).at(-1);
+    const checkHeading = lastChecks?.split('\n', 1)[0] ?? '';
+    const checkRevision = /^Checks at ([a-f0-9]+)/.exec(checkHeading)?.[1];
+    const clip = (value: string, limit: number) => value.length <= limit ? value : value.slice(0, limit - 1) + '…';
+    let summary = content(lastScribe)
+      .split(/\n+Shell commands and exit codes\b/)[0]
+      .split(/\n+Full execution log:/)[0].trim();
+    if (summary) summary = clip(summary, 1500);
+    let checks = content(lastChecks);
+    if (checks) checks = clip(checks, 2000);
+    const latestReview = content(lastReview);
+    return {
+      ...change,
+      files,
+      ...(filesTruncated ? { filesTruncated: true } : {}),
+      ...(summary ? { summary } : {}),
+      ...(checks ? { checks, ...(checkRevision ? { latestCheckRevision: checkRevision } : {}) } : {}),
+      ...(latestReview ? { latestReview: clip(latestReview, 1500) } : {}),
+    };
+  }
+
   private diff(repo: Repository, change: Change) {
     return repoGit(repo, ['diff', '--no-ext-diff', '--no-textconv', change.state.base, change.oid, '--', '.', ':(exclude)openspec']);
   }
@@ -422,9 +457,19 @@ export class Workflow {
             }).finally(() => { this.checkProgress = undefined; });
             return this.serial(async () => {
               signal.throwIfAborted();
+              const setupFailure = result.setupFailure;
+              const evidence = setupFailure ? `${setupFailure}\n\n${result.report}` : result.report;
+              if (setupFailure) {
+                const next: State = {
+                  ...state, phase: 'paused', step: 'test', infrastructureFailure: true,
+                  error: setupFailure.slice(0, 4000),
+                };
+                return this.save(repo, current, next, clean =>
+                  this.record(clean, notes, `Checks at ${current.oid.slice(0, 12)}`, evidence));
+              }
               const next = result.passed ? { ...state, step: 'review' as const } : this.correction(state, 'Project checks failed');
               return this.save(repo, current, next, clean =>
-                this.record(clean, notes, `Checks at ${current.oid.slice(0, 12)}`, result.report));
+                this.record(clean, notes, `Checks at ${current.oid.slice(0, 12)}`, evidence));
             });
           }
           const diff = (await this.diff(repo, current)).slice(0, 150_000);

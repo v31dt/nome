@@ -8,6 +8,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { registerNome } from "../extensions/nome.ts";
+import { inspectCandidate } from "../extensions/nome-inspect.ts";
 import { createTarget, discoverRepo, managedProject, readSettings, refreshTarget, repoSettings, saveSettings, sharedSettings } from "../extensions/nome-project.ts";
 
 const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, "-c", "user.name=Test", "-c", "user.email=test@example.test",
@@ -109,7 +110,58 @@ test("Nome saves the shared Scribe model and per-repo checks outside the checkou
   chat.inputs.push("   ", "");
   await chat.command("nome-config");
   assert.deepEqual(readSettings(file), saved);
+  chat.choices.push("Repository tests", "npm-ci (download locked dependencies)");
+  chat.inputs.push("   ", "");
+  await chat.command("nome-config");
+  const npmSaved = readSettings(file);
+  assert.deepEqual(npmSaved, { tests: { checks: [["node", "--test"]], testImage: "runtime-image", setup: "npm-ci" } });
+  chat.choices.push("Repository tests");
+  chat.inputs.push("   ", "");
+  await chat.command("nome-config");
+  assert.deepEqual(readSettings(file), npmSaved);
+  chat.choices.push("Repository tests", "Prepared image (dependencies already installed)");
+  chat.inputs.push("   ", "");
+  await chat.command("nome-config");
+  assert.deepEqual(readSettings(file), saved);
   assert.equal(git(cwd, "status", "--porcelain"), "");
+});
+
+test("candidate inspection paginates overlong lines and rejects unsafe paths", async t => {
+  const { directory } = await fixture(t);
+  const work = join(directory, "source");
+  const repo = join(directory, "repo.git");
+  await mkdir(work);
+  git(work, "init", "--quiet", "-b", "main");
+  await writeFile(join(work, "long.txt"), "x".repeat(50) + "\nnext\n");
+  git(work, "add", ".");
+  git(work, "commit", "-qm", "Base");
+  const base = git(work, "rev-parse", "HEAD");
+  await writeFile(join(work, "long.txt"), "x".repeat(50) + "END\nnext\n");
+  git(work, "add", ".");
+  git(work, "commit", "-qm", "Candidate");
+  const revision = git(work, "rev-parse", "HEAD");
+  execFileSync("git", ["clone", "--bare", "--quiet", work, repo]);
+  let offset = 0;
+  let text = "";
+  let pages = 0;
+  for (;;) {
+    const page = await inspectCandidate(repo, revision, base, { path: "long.txt", offset, limit: 7 });
+    text += page.content;
+    pages++;
+    if (page.nextOffset === undefined) {
+      assert.equal(page.truncated, false);
+      break;
+    }
+    assert.equal(page.truncated, true);
+    assert.ok(page.nextOffset > offset);
+    offset = page.nextOffset;
+    assert.ok(pages < 20);
+  }
+  assert.equal(text, "x".repeat(50) + "END\nnext\n");
+  assert.ok(pages > 3);
+  await assert.rejects(inspectCandidate(repo, revision, base, { path: "../secret" }), /literal repository-relative path/i);
+  await assert.rejects(inspectCandidate(repo, revision, base, { path: "/etc/passwd" }), /literal repository-relative path/i);
+  await assert.rejects(inspectCandidate(repo, revision, base, { path: "--output=patch" }), /literal repository-relative path/i);
 });
 
 test("one handoff approval leads to checked, reviewed, unstaged edits and preserves conflicts", {
@@ -222,7 +274,7 @@ if (fs.existsSync(limit)) {
       assert.ok(chat.updates.includes("Stopping…"));
       assert.ok(chat.updates.includes("Paused"));
       assert.equal(await readFile(file, "utf8"), "local work\n");
-      first = await chat.action({ action: "resume", id: plan.id, expected: paused.oid });
+      first = await chat.action({ action: "review", id: plan.id, expected: paused.oid, verdict: "changes", findings: "Resume after stop." });
     } else if (sibling) {
       await writeFile(join(bin, "limit-next"), "");
       const paused = await chat.action(request);
@@ -230,8 +282,11 @@ if (fs.existsSync(limit)) {
       assert.equal(paused.state.step, "implement");
       assert.equal(paused.state.partialWork, true, paused.state.error);
       assert.match(paused.state.error, /quota limit reached.*Partial edits saved/);
-      assert.match(paused.diff, /partial from quota/);
-      assert.match(paused.artifacts["tasks.md"], /\[ \]/);
+      assert.equal(paused.diff, undefined);
+      assert.equal(paused.artifacts, undefined);
+      assert.ok(paused.files.includes("src/hello.txt"));
+      const partial = await chat.action({ action: "inspect", repository: mode, id: plan.id, expected: paused.oid, path: "src/hello.txt" });
+      assert.match(partial.content, /partial from quota/);
       assert.equal(await readFile(file, "utf8"), "local work\n");
       first = await chat.action({ action: "resume", repository: mode, id: plan.id, expected: paused.oid });
     } else {
@@ -240,15 +295,36 @@ if (fs.existsSync(limit)) {
     if (mode === "checkout-ready") assert.match(chat.approvalDetails.at(-1), /Branch ready/);
     assert.match(chat.approvalDetails.at(-1), /fixture-model · thinking high/);
     assert.equal(first.reviewRequested, true, first.state?.error);
-    assert.match(first.diff, /attempt two/);
+    assert.equal(first.diff, undefined);
+    assert.equal(first.artifacts, undefined);
+    assert.match(first.summary, /attempt two/);
+    assert.doesNotMatch(first.summary, /attempt one|Shell commands/);
+    assert.match(first.checks, /exit 0/);
+    assert.doesNotMatch(first.checks, /exit 1/);
+    assert.ok(first.files.includes("src/hello.txt"));
     assert.ok(chat.updates.some(status => status.startsWith(sibling ? "Scribe · checkout-ready · attempt 1" : "Scribe · attempt 1")));
     assert.ok(chat.updates.includes("Running independent checks"));
     assert.ok(chat.updates.includes("Waiting for Nomarch review"));
-    assert.match(first.artifacts["review.md"], /exit 1/);
+    assert.equal(await readFile(file, "utf8"), "local work\n");
+    const inspectBase = input => chat.action({ action: "inspect", ...(sibling ? { repository: mode } : {}), id: plan.id, ...input });
+    const inspected = await inspectBase({ expected: first.oid, path: "src/hello.txt" });
+    assert.match(inspected.content, /attempt two/);
+    assert.equal(inspected.truncated, false);
+    const inspectedDiff = await inspectBase({ expected: first.oid, path: "src/hello.txt", kind: "diff" });
+    assert.match(inspectedDiff.diff, /attempt two/);
+    await assert.rejects(inspectBase({ expected: first.oid, path: "../secret" }), /literal repository-relative path/i);
+    await assert.rejects(inspectBase({ expected: first.oid, path: "/etc/passwd" }), /literal repository-relative path/i);
+    await assert.rejects(inspectBase({ expected: first.oid, path: "--output=patch" }), /literal repository-relative path/i);
+    await assert.rejects(inspectBase({ expected: first.oid, path: ":(glob)src/hello.txt" }), /literal repository-relative path/i);
     assert.equal(await readFile(file, "utf8"), "local work\n");
     const next = await chat.action({ action: "review", id: plan.id, expected: first.oid, verdict: "changes", findings: "Revise the greeting." });
     assert.equal(next.reviewRequested, true, next.state?.error);
-    assert.match(next.diff, /reviewed/);
+    assert.equal(next.diff, undefined);
+    assert.match(next.summary, /reviewed/);
+    assert.match(next.checks, /exit 0/);
+    await assert.rejects(inspectBase({ expected: first.oid, path: "src/hello.txt" }), /revision changed/i);
+    const nextInspect = await inspectBase({ expected: next.oid, path: "src/hello.txt", kind: "diff" });
+    assert.match(nextInspect.diff, /reviewed/);
     if (mode === "checkout-switched") git(cwd, "switch", "-c", "other");
     else if (conflict) await writeFile(file, "modified during Scribe\n");
     const final = await chat.action({ action: "review", id: plan.id, expected: next.oid, verdict: "pass", findings: "Ready." });
@@ -267,6 +343,11 @@ if (fs.existsSync(limit)) {
       assert.equal(existsSync(join(cwd, "openspec")), false);
     } else {
       assert.equal(final.phase, "ready", final.reason);
+      assert.match(final.review, /Ready\./);
+      assert.doesNotMatch(final.review, /attempt one|Shell commands/);
+      assert.ok(JSON.stringify(final).length < 20_000);
+      assert.match(final.summary, /reviewed/);
+      assert.match(final.latestCheck, /exit 0/);
       assert.equal(await readFile(file, "utf8"), "local work reviewed\n");
       assert.match(await readFile(join(cwd, "openspec/changes/change-greeting/tasks.md"), "utf8"), /\[x\]/);
       assert.equal(existsSync(join(cwd, "openspec/changes/change-greeting/workflow.md")), false);
