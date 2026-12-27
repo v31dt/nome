@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { markScribeWorkspaceReady, openScribeSession } from '../../src/scribe-session.ts';
 import { checked, run } from '../../src/process.ts';
-import { container, instructions, parsePi, PodmanRunner } from '../../src/agents.ts';
+import { container, instructions, ModelLimitError, parsePi, PodmanRunner } from '../../src/agents.ts';
 
 import { commandActivity } from './activity.mjs';
 
@@ -138,9 +138,8 @@ export async function runScribe({ config, request, directory, api, compat, setup
       env: { PATH, HOME: client, PI_CODING_AGENT_DIR: client, PI_OFFLINE: '1', XDG_RUNTIME_DIR,
         NOME_CONTAINER: name, NOME_PODMAN_HOME: HOME, NOME_TRACE: trace, NOME_SCRIBE_API_KEY: key },
     });
-    if (result.code !== 0) throw new Error('Pi exited with code ' + result.code);
     stage = 'Reading Scribe result';
-    const answer = parsePi(result.stdout);
+    const answer = parsePi(result.stdout, result.code);
     if (typeof answer?.summary !== 'string') throw new Error('Missing Scribe summary');
     let commands = '';
     for await (const line of createInterface({ input: createReadStream(trace), crlfDelay: Infinity })) {
@@ -156,6 +155,7 @@ export async function runScribe({ config, request, directory, api, compat, setup
     const reason = error instanceof Error ? error.message : String(error);
     const safeReason = reason.split(key).join('[redacted]').replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 1000);
     report(stage, { outcome, reason: safeReason });
+    if (error instanceof ModelLimitError) throw error;
     throw new Error(stage + ': ' + safeReason);
   } finally {
     let workspaceReady = false;

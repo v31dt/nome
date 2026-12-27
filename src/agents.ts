@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { npmInstall, podmanEnvironment, prepareDependencies } from './npm-setup.ts';
 import { checked, run } from './process.ts';
-import type { ScribeSession } from './scribe-session.ts';
+import { markScribeWorkspaceReady, type ScribeSession } from './scribe-session.ts';
 import type { Config, Repository, Role } from './config.ts';
 
 export type AgentRequest = {
@@ -36,12 +36,28 @@ export const container = (name: string, label: string, dir: string, image: strin
   ...extra, '--', image,
 ];
 
-export function parsePi(stdout: string) {
+export class ModelLimitError extends Error {
+  constructor() { super('Model token, rate, or quota limit reached.'); }
+}
+
+// The isolated worker uses this exit status to send a typed failure to the extension.
+export const modelLimitExitCode = 75;
+
+const providerLimit = /\b(?:429|insufficient[_ ](?:quota|credits)|quota(?:[_ ]exceeded| (?:has been )?exceeded)|(?:rate|usage|token)[_ ]limit(?:ed|[_ ](?:exceeded|reached))?|credit balance|context[_ ]length[_ ]exceeded|context window)\b/i;
+
+export function parsePi(stdout: string, exitCode = 0) {
   let final: string | undefined;
+  let limited = false;
   let settled = false;
   for (const line of stdout.split('\n').filter(Boolean)) {
-    const event = JSON.parse(line);
+    let event;
+    try { event = JSON.parse(line); } catch (error) {
+      if (!exitCode) throw error;
+      continue;
+    }
     if (event.type === 'message_end' && event.message?.role === 'assistant') {
+      const { stopReason, errorMessage } = event.message;
+      limited = stopReason === 'length' || (stopReason === 'error' && providerLimit.test(errorMessage ?? ''));
       final = undefined;
       if (event.message.stopReason === 'stop') {
         final = event.message.content.filter((block: { type: string }) => block.type === 'text')
@@ -50,6 +66,8 @@ export function parsePi(stdout: string) {
     }
     if (event.type === 'agent_settled') settled = event.aborted === false;
   }
+  if (limited) throw new ModelLimitError();
+  if (exitCode) throw new Error(`Agent process exited with status ${exitCode}`);
   if (!settled || !final) throw new Error('Pi did not complete with a final text response');
   const fenced = /^\s*```(?:json)?\s*\n([\s\S]*?)\n```\s*$/.exec(final);
   return JSON.parse(fenced?.[1] ?? final);
@@ -69,11 +87,12 @@ export class PodmanRunner implements Runner {
     if (ids) await checked(['podman', 'rm', '--ignore', '--force', ...ids.split('\n')]);
   }
 
-  async execute(name: string, argv: string[], signal: AbortSignal, input?: string, env?: NodeJS.ProcessEnv) {
+  async execute(name: string, argv: string[], signal: AbortSignal, input?: string, env?: NodeJS.ProcessEnv, onRemoved?: () => Promise<void>) {
     try {
       return await run(argv, { signal, input, env, timeout: this.config.timeoutMs });
     } finally {
-      await run(['podman', 'rm', '--ignore', '--force', name], { timeout: 15_000 }).catch(() => undefined);
+      const cleanup = await run(['podman', 'rm', '--ignore', '--force', name], { timeout: 15_000 }).catch(() => undefined);
+      if (cleanup?.code === 0) await onRemoved?.();
     }
   }
 
@@ -123,14 +142,26 @@ export class PodmanRunner implements Runner {
           '--provider', config.provider, '--model', config.model,
           ...(config.thinking ? ['--thinking', config.thinking] : [])]
         : config.command!;
+      const session = request.role === 'scribe' && config.adapter === 'pi' ? request.session : undefined;
+      let workspaceReady = false;
       const result = await this.execute(name, [
         ...container(name, this.label, dir, config.image, request.role === 'nomarch', true, flags), ...argv,
       ], signal, config.adapter === 'pi' ? prompt : JSON.stringify({
         ...request, prompt, provider: config.provider, model: config.model, thinking: config.thinking,
         workspace: '/workspace',
-      }), env);
+      }), env, async () => { workspaceReady = true; });
+      if (config.adapter === 'pi') {
+        try {
+          return parsePi(result.stdout, result.code);
+        } catch (error) {
+          if (session && workspaceReady && error instanceof ModelLimitError) {
+            await markScribeWorkspaceReady(this.config.stateDir, session);
+          }
+          throw error;
+        }
+      }
       if (result.code !== 0) throw new Error(`Agent process exited with status ${result.code}`);
-      return config.adapter === 'pi' ? parsePi(result.stdout) : JSON.parse(result.stdout);
+      return JSON.parse(result.stdout);
     } finally {
       if (temporaryProfile) await rm(temporaryProfile, { recursive: true, force: true });
     }

@@ -117,6 +117,8 @@ Open `http://127.0.0.1:8765` and sign in as `nome` with `NOME_PASSWORD`.
 
 A message sent after spec approval reopens discussion and requires fresh spec approval. If the target branch moves, cancel the change and open a fresh change from the updated target. Cancelled branches remain under `refs/heads/nome/`. Restarting after interruption pauses the last committed checkpoint. Use **Resume** to continue. Back up the bare repositories, including the `nome/*` branches, to retain the workflow history.
 
+When Pi reports a token, rate, or quota limit during Scribe implementation, Nome pauses and saves any partial edits it can safely validate. Resolve the limit, then resume the current handoff in Pi or click **Resume** in the web UI. The approved spec and task status stay in place. If the workspace cannot be saved safely, Resume uses the last saved revision instead.
+
 The service runs one agent or check job at a time across all configured repositories. Each repository can have one active change. v1 uses OpenSpec's standard spec-driven artifacts and requires at least one spec delta. Project checks run outside agent containers and have no model credentials.
 
 ## Harness adapter contract

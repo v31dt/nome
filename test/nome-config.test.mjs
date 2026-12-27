@@ -149,12 +149,27 @@ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 550);
 const file = join(workspace, "src/hello.txt");
 const current = fs.readFileSync(file, "utf8");
 if (!current.startsWith("local work")) process.exit(2);
-const revision = current.includes("attempt two") ? "reviewed" :
-  current.includes("attempt one") ? "attempt two" : "attempt one";
-fs.writeFileSync(file, "local work " + revision + "\\n");
-console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop",
-  content: [{ type: "text", text: JSON.stringify({ summary: revision, completed: [1] }) }] } }));
-console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
+const limit = join(__dirname, "limit-next");
+const requirePartial = join(__dirname, "require-partial");
+if (fs.existsSync(limit)) {
+  fs.unlinkSync(limit);
+  fs.writeFileSync(requirePartial, "");
+  fs.writeFileSync(file, "local work partial from quota\\n");
+  console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error",
+    errorMessage: "429 insufficient_quota", content: [] } }));
+  process.exitCode = 1;
+} else {
+  if (fs.existsSync(requirePartial)) {
+    fs.unlinkSync(requirePartial);
+    if (!current.includes("partial from quota")) process.exit(5);
+  }
+  const revision = current.includes("attempt two") ? "reviewed" :
+    current.includes("attempt one") ? "attempt two" : "attempt one";
+  fs.writeFileSync(file, "local work " + revision + "\\n");
+  console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop",
+    content: [{ type: "text", text: JSON.stringify({ summary: revision, completed: [1] }) }] } }));
+  console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
+}
 `, { mode: 0o700 });
   saveSettings(sharedSettings(), { scribe: { provider: model.provider, id: model.id } });
   const plan = {
@@ -208,6 +223,17 @@ console.log(JSON.stringify({ type: "agent_settled", aborted: false }));
       assert.ok(chat.updates.includes("Paused"));
       assert.equal(await readFile(file, "utf8"), "local work\n");
       first = await chat.action({ action: "resume", id: plan.id, expected: paused.oid });
+    } else if (sibling) {
+      await writeFile(join(bin, "limit-next"), "");
+      const paused = await chat.action(request);
+      assert.equal(paused.state.phase, "paused");
+      assert.equal(paused.state.step, "implement");
+      assert.equal(paused.state.partialWork, true, paused.state.error);
+      assert.match(paused.state.error, /quota limit reached.*Partial edits saved/);
+      assert.match(paused.diff, /partial from quota/);
+      assert.match(paused.artifacts["tasks.md"], /\[ \]/);
+      assert.equal(await readFile(file, "utf8"), "local work\n");
+      first = await chat.action({ action: "resume", repository: mode, id: plan.id, expected: paused.oid });
     } else {
       first = await chat.action(request);
     }

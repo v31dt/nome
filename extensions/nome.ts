@@ -174,7 +174,7 @@ function describeChecks(settings: RunSettings) {
 }
 
 async function openProject(registry: ExtensionContext["modelRegistry"], project: SessionProject, stateDir: string, holder: Omit<Controller, "api">) {
-  const [{ Workflow }, { PodmanRunner }, { run }] = await Promise.all(["workflow", "agents", "process"].map(name =>
+  const [{ Workflow }, { PodmanRunner, ModelLimitError, modelLimitExitCode }, { run }] = await Promise.all(["workflow", "agents", "process"].map(name =>
     import(pathToFileURL(join(nome, "src", name + ".ts")).href)));
   const repo = {
     id: "project", path: project.repository, target: privateBranch(project),
@@ -240,6 +240,7 @@ async function openProject(registry: ExtensionContext["modelRegistry"], project:
         } }),
         timeout: scribeTimeoutMs === 0 ? 0 : scribeTimeoutMs + config.timeoutMs + 150_000, killGraceMs: 20_000, signal,
       });
+      if (result.code === modelLimitExitCode) throw new ModelLimitError();
       if (result.code !== 0) throw new Error(result.stderr.trim().split(auth.apiKey).join("[redacted]").slice(-1200) || "Scribe exited with code " + result.code);
       return JSON.parse(result.stdout);
     },

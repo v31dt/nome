@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parsePi, PodmanRunner } from '../src/agents.ts';
+import { ModelLimitError, parsePi, PodmanRunner } from '../src/agents.ts';
 import type { Runner } from '../src/agents.ts';
 import type { Config, Repository } from '../src/config.ts';
 import { loadConfig } from '../src/config.ts';
@@ -229,6 +229,38 @@ test('Stop saves partial source and resume starts from that revision', async t =
   await waitFor(workflow, one, id, 'approval');
 });
 
+test('Scribe keeps the previous revision when a limit leaves an unsafe or unconfirmed workspace', async t => {
+  for (const ready of [true, false]) {
+    await t.test(ready ? 'protected files changed' : 'workspace not confirmed', async t => {
+      const { config, one } = await fixture(t);
+      const runner: Runner = {
+        async agent(request, dir) {
+          if (request.phase === 'discuss') return blueprint;
+          await writeFile(join(dir, 'hello.txt'), 'unsaved\n');
+          if (ready) {
+            await writeFile(join(dir, 'openspec', 'changes', request.change, 'tasks.md'), 'invalid\n');
+            await markScribeWorkspaceReady(config.stateDir, request.session!);
+          }
+          throw new ModelLimitError();
+        },
+        async checks() { assert.fail('Paused attempts must not run checks'); },
+      };
+      const workflow = new Workflow(config, runner);
+      await workflow.init();
+      t.after(() => workflow.shutdown());
+      const id = 'update-message';
+      await workflow.action(one, { type: 'create', id, message: 'Update it' });
+      const draft = await waitFor(workflow, one, id, 'draft');
+      await workflow.action(one, { type: 'approve', id, expected: draft.oid });
+      const paused = await waitFor(workflow, one, id, 'paused');
+      assert.equal(paused.state.approved, draft.oid);
+      assert.equal(paused.state.partialWork, undefined);
+      assert.match(paused.state.error!, /Resume from the last saved revision/);
+      assert.equal(await repoGit(one, ['show', `${paused.oid}:hello.txt`]), 'before\n');
+    });
+  }
+});
+
 test('Scribe remembers complete tool exchanges and keeps provider sessions separate', async t => {
   const { config } = await fixture(t);
   const scope = 'approved-change';
@@ -244,6 +276,10 @@ test('Scribe remembers complete tool exchanges and keeps provider sessions separ
   ];
   const transcript = (length: number) => entries.slice(0, length).map(entry => JSON.stringify(entry)).join('\n') + '\n';
   assert.equal(completeTranscript(transcript(5) + '{', first.cwd), transcript(4));
+  for (const stopReason of ['length', 'error']) {
+    const truncated = JSON.stringify(message('assistant', { stopReason, content: [] })) + '\n';
+    assert.equal(completeTranscript(transcript(4) + truncated, first.cwd), transcript(4));
+  }
   await writeFile(first.file, transcript(5) + '{');
   await first.close();
   const second = await openScribeSession(config.stateDir, {
@@ -269,6 +305,13 @@ test('Pi adapter requires successful settlement and parses the final reply', () 
   assert.deepEqual(parsePi(events.map(event => JSON.stringify(event)).join('\n')), { message: 'done' });
   assert.throws(() => parsePi(JSON.stringify(events[0])), /did not complete/);
   assert.throws(() => parsePi('not JSON'), SyntaxError);
+  const failed = (stopReason: string, errorMessage?: string) =>
+    JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason, errorMessage } });
+  assert.throws(() => parsePi(failed('length')), ModelLimitError);
+  assert.throws(() => parsePi(failed('error', '429 insufficient_quota'), 1), ModelLimitError);
+  assert.throws(() => parsePi(failed('error', '403 invalid API key')), /did not complete/);
+  assert.deepEqual(parsePi(failed('error', '429 rate limit') + '\n' + events.map(event => JSON.stringify(event)).join('\n')),
+    { message: 'done' });
 });
 
 test('OpenAI-compatible scribe profiles use a private file and pass the key only by environment name', async t => {

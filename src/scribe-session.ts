@@ -79,7 +79,7 @@ export function completeTranscript(raw: string, cwd: string) {
       activeTurn = true;
       atBoundary = false;
     } else if (activeTurn && message.role === 'assistant') {
-      if (pending.size || message.stopReason === 'aborted' || message.stopReason === 'error') break;
+      if (pending.size || ['aborted', 'error', 'length'].includes(message.stopReason)) break;
       for (const block of message.content ?? []) {
         if (block.type === 'toolCall') pending.add(block.id);
       }
