@@ -459,7 +459,17 @@ test('Pi adapter requires successful settlement and parses the final reply', () 
     JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason, errorMessage } });
   assert.throws(() => parsePi(failed('length')), ModelLimitError);
   assert.throws(() => parsePi(failed('error', '429 insufficient_quota'), 1), ModelLimitError);
-  assert.throws(() => parsePi(failed('error', '403 invalid API key')), /did not complete/);
+  assert.throws(() => parsePi(failed('error', '403 invalid API key')), /403 invalid API key/);
+  assert.throws(() => parsePi(failed('error', 'Unsupported model'), 1), /status 1: Unsupported model/);
+  assert.throws(() => parsePi('', 1, 'Provider initialization failed'), /Provider initialization failed/);
+  assert.throws(() => parsePi(failed('error', '429 insufficient_quota: daily allowance exhausted')),
+    error => error instanceof ModelLimitError && /daily allowance exhausted/.test(error.message));
+  assert.throws(() => parsePi(failed('error', 'Authentication failed: fixture-secret; Bearer private-token'),
+    0, '', ['fixture-secret']), error => error instanceof Error && /Authentication failed/.test(error.message) &&
+      !/fixture-secret|private-token/.test(error.message));
+  assert.throws(() => parsePi('', 1, 'API_KEY=private-key password=private-pass'),
+    error => error instanceof Error && !/private-key|private-pass/.test(error.message));
+  assert.throws(() => parsePi(failed('error', 'x'.repeat(20000))), error => error instanceof Error && error.message.length < 6200);
   assert.deepEqual(parsePi(failed('error', '429 rate limit') + '\n' + events.map(event => JSON.stringify(event)).join('\n')),
     { message: 'done' });
 });

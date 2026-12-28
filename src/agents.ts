@@ -39,7 +39,9 @@ export const container = (name: string, label: string, dir: string, image: strin
 ];
 
 export class ModelLimitError extends Error {
-  constructor() { super('Model token, rate, or quota limit reached.'); }
+  constructor(detail?: string) {
+    super('Model token, rate, or quota limit reached.' + (detail ? ' ' + detail : ''));
+  }
 }
 
 // The isolated worker uses this exit status to send a typed failure to the extension.
@@ -47,8 +49,14 @@ export const modelLimitExitCode = 75;
 
 const providerLimit = /\b(?:429|insufficient[_ ](?:quota|credits)|quota(?:[_ ]exceeded| (?:has been )?exceeded)|(?:rate|usage|token)[_ ]limit(?:ed|[_ ](?:exceeded|reached))?|credit balance|context[_ ]length[_ ]exceeded|context window)\b/i;
 
-export function parsePi(stdout: string, exitCode = 0) {
+export function redactDiagnostic(text: string, secrets: string[] = []) {
+  for (const secret of secrets.filter(Boolean)) text = text.split(secret).join('[redacted]');
+  return excerpt(text, 6000);
+}
+
+export function parsePi(stdout: string, exitCode = 0, stderr = '', secrets: string[] = []) {
   let final: string | undefined;
+  let failure: string | undefined;
   let limited = false;
   let settled = false;
   for (const line of stdout.split('\n').filter(Boolean)) {
@@ -59,6 +67,8 @@ export function parsePi(stdout: string, exitCode = 0) {
     }
     if (event.type === 'message_end' && event.message?.role === 'assistant') {
       const { stopReason, errorMessage } = event.message;
+      failure = typeof errorMessage === 'string' && errorMessage.trim()
+        ? redactDiagnostic(errorMessage, secrets) : undefined;
       limited = stopReason === 'length' || (stopReason === 'error' && providerLimit.test(errorMessage ?? ''));
       final = undefined;
       if (event.message.stopReason === 'stop') {
@@ -68,9 +78,11 @@ export function parsePi(stdout: string, exitCode = 0) {
     }
     if (event.type === 'agent_settled') settled = event.aborted === false;
   }
-  if (limited) throw new ModelLimitError();
-  if (exitCode) throw new Error(`Agent process exited with status ${exitCode}`);
-  if (!settled || !final) throw new Error('Pi did not complete with a final text response');
+  const diagnostic = failure ?? (stderr.trim() ? redactDiagnostic(stderr, secrets) : undefined);
+  const detail = diagnostic ? ': ' + diagnostic : '';
+  if (limited) throw new ModelLimitError(diagnostic);
+  if (exitCode) throw new Error(`Agent process exited with status ${exitCode}${detail}`);
+  if (!settled || !final) throw new Error('Pi did not complete with a final text response' + detail);
   const fenced = /^\s*```(?:json)?\s*\n([\s\S]*?)\n```\s*$/.exec(final);
   return JSON.parse(fenced?.[1] ?? final);
 }
@@ -378,7 +390,8 @@ export class PodmanRunner implements Runner {
       }), env, async () => { workspaceReady = true; });
       if (config.adapter === 'pi') {
         try {
-          return parsePi(result.stdout, result.code);
+          return parsePi(result.stdout, result.code, result.stderr,
+            [...credentials].map(name => env[name] ?? ''));
         } catch (error) {
           if (session && workspaceReady && error instanceof ModelLimitError) {
             await markScribeWorkspaceReady(this.config.stateDir, session);

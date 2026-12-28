@@ -127,6 +127,8 @@ When a Pi approval dialog is missed, times out, is dismissed, or is interrupted,
 
 The service runs one agent or check job at a time across all configured repositories. Each repository can have one active change. v1 uses OpenSpec's standard spec-driven artifacts and requires at least one spec delta. Project checks run outside agent containers and have no model credentials.
 
+Scribe failure diagnostics retain the model's reported error message and, when needed, process stderr in the private `scribe-logs/*.events.jsonl` files and workflow failure status. Messages are bounded and credentials are redacted; full prompts and model responses are not saved as diagnostic logs. Model errors are logged when received, including errors followed by a successful retry.
+
 ## Harness adapter contract
 
 Set a role's `adapter` to `command` and supply a `command` argv array available in that role's image. The process receives one JSON object on stdin. The request includes `role`, `phase`, `change`, `prompt`, `provider`, `model`, an optional `thinking` setting, and `workspace` (`/workspace`). Return one JSON object on stdout and send diagnostics to stderr.
