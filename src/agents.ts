@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { npmInstall, podmanEnvironment, prepareDependencies } from './npm-setup.ts';
-import { checked, run } from './process.ts';
+import { checked, ProcessRecordLimitError, run } from './process.ts';
+export { ProcessRecordLimitError } from './process.ts';
 import { markScribeWorkspaceReady, type ScribeSession } from './scribe-session.ts';
 import type { Config, Repository, Role } from './config.ts';
 
@@ -46,6 +47,7 @@ export class ModelLimitError extends Error {
 
 // The isolated worker uses this exit status to send a typed failure to the extension.
 export const modelLimitExitCode = 75;
+export const outputLimitExitCode = 76;
 
 const providerLimit = /\b(?:429|insufficient[_ ](?:quota|credits)|quota(?:[_ ]exceeded| (?:has been )?exceeded)|(?:rate|usage|token)[_ ]limit(?:ed|[_ ](?:exceeded|reached))?|credit balance|context[_ ]length[_ ]exceeded|context window)\b/i;
 
@@ -54,16 +56,17 @@ export function redactDiagnostic(text: string, secrets: string[] = []) {
   return excerpt(text, 6000);
 }
 
-export function parsePi(stdout: string, exitCode = 0, stderr = '', secrets: string[] = []) {
+export function createPiParser(secrets: string[] = [], onEvent?: (event: any) => void) {
   let final: string | undefined;
   let failure: string | undefined;
   let limited = false;
   let settled = false;
-  for (const line of stdout.split('\n').filter(Boolean)) {
+  let malformed = false;
+  const line = (record: string) => {
     let event;
-    try { event = JSON.parse(line); } catch (error) {
-      if (!exitCode) throw error;
-      continue;
+    try { event = JSON.parse(record); } catch {
+      malformed = true;
+      return;
     }
     if (event.type === 'message_end' && event.message?.role === 'assistant') {
       const { stopReason, errorMessage } = event.message;
@@ -77,14 +80,33 @@ export function parsePi(stdout: string, exitCode = 0, stderr = '', secrets: stri
       }
     }
     if (event.type === 'agent_settled') settled = event.aborted === false;
-  }
-  const diagnostic = failure ?? (stderr.trim() ? redactDiagnostic(stderr, secrets) : undefined);
-  const detail = diagnostic ? ': ' + diagnostic : '';
-  if (limited) throw new ModelLimitError(diagnostic);
-  if (exitCode) throw new Error(`Agent process exited with status ${exitCode}${detail}`);
-  if (!settled || !final) throw new Error('Pi did not complete with a final text response' + detail);
-  const fenced = /^\s*```(?:json)?\s*\n([\s\S]*?)\n```\s*$/.exec(final);
-  return JSON.parse(fenced?.[1] ?? final);
+    onEvent?.(event);
+  };
+  return {
+    streamStdout: {
+      line,
+      // Pi serializes these events with the type first. agent_end contains all new
+      // messages; turn_end repeats the turn's messages. Neither signals settlement.
+      skip: (prefix: string) => /^\{"type":"(?:agent_end|turn_end|message_update)",/.test(prefix),
+    },
+    finish(exitCode = 0, stderr = '') {
+      if (!exitCode && malformed) throw new SyntaxError('Malformed Pi JSON event');
+      const diagnostic = failure ?? (stderr.trim() ? redactDiagnostic(stderr, secrets) : undefined);
+      const detail = diagnostic ? ': ' + diagnostic : '';
+      if (limited) throw new ModelLimitError(diagnostic);
+      if (exitCode) throw new Error(`Agent process exited with status ${exitCode}${detail}`);
+      if (!settled || !final) throw new Error('Pi did not complete with a final text response' + detail);
+      const fenced = /^\s*```(?:json)?\s*\n([\s\S]*?)\n```\s*$/.exec(final);
+      try { return JSON.parse(fenced?.[1] ?? final); }
+      catch { throw new SyntaxError('Malformed Pi final JSON response'); }
+    },
+  };
+}
+
+export function parsePi(stdout: string, exitCode = 0, stderr = '', secrets: string[] = []) {
+  const parser = createPiParser(secrets);
+  for (const line of stdout.split('\n').filter(Boolean)) parser.streamStdout.line(line);
+  return parser.finish(exitCode, stderr);
 }
 
 
@@ -325,9 +347,10 @@ export class PodmanRunner implements Runner {
     if (ids) await checked(['podman', 'rm', '--ignore', '--force', ...ids.split('\n')]);
   }
 
-  async execute(name: string, argv: string[], signal: AbortSignal, input?: string, env?: NodeJS.ProcessEnv, onRemoved?: () => Promise<void>) {
+  async execute(name: string, argv: string[], signal: AbortSignal, input?: string, env?: NodeJS.ProcessEnv, onRemoved?: () => Promise<void>,
+    streamStdout?: ReturnType<typeof createPiParser>['streamStdout']) {
     try {
-      return await run(argv, { signal, input, env, timeout: this.config.timeoutMs });
+      return await run(argv, { signal, input, env, timeout: this.config.timeoutMs, streamStdout });
     } finally {
       const cleanup = await run(['podman', 'rm', '--ignore', '--force', name], { timeout: 15_000 }).catch(() => undefined);
       if (cleanup?.code === 0) await onRemoved?.();
@@ -381,26 +404,24 @@ export class PodmanRunner implements Runner {
           ...(config.thinking ? ['--thinking', config.thinking] : [])]
         : config.command!;
       const session = request.role === 'scribe' && config.adapter === 'pi' ? request.session : undefined;
+      const pi = config.adapter === 'pi' ? createPiParser([...credentials].map(name => env[name] ?? '')) : undefined;
       let workspaceReady = false;
-      const result = await this.execute(name, [
-        ...container(name, this.label, dir, config.image, request.role === 'nomarch', true, flags), ...argv,
-      ], signal, config.adapter === 'pi' ? prompt : JSON.stringify({
-        ...request, prompt, provider: config.provider, model: config.model, thinking: config.thinking,
-        workspace: '/workspace',
-      }), env, async () => { workspaceReady = true; });
-      if (config.adapter === 'pi') {
-        try {
-          return parsePi(result.stdout, result.code, result.stderr,
-            [...credentials].map(name => env[name] ?? ''));
-        } catch (error) {
-          if (session && workspaceReady && error instanceof ModelLimitError) {
-            await markScribeWorkspaceReady(this.config.stateDir, session);
-          }
-          throw error;
+      try {
+        const result = await this.execute(name, [
+          ...container(name, this.label, dir, config.image, request.role === 'nomarch', true, flags), ...argv,
+        ], signal, pi ? prompt : JSON.stringify({
+          ...request, prompt, provider: config.provider, model: config.model, thinking: config.thinking,
+          workspace: '/workspace',
+        }), env, async () => { workspaceReady = true; }, pi?.streamStdout);
+        if (pi) return pi.finish(result.code, result.stderr);
+        if (result.code !== 0) throw new Error(`Agent process exited with status ${result.code}`);
+        return JSON.parse(result.stdout);
+      } catch (error) {
+        if (session && workspaceReady && (error instanceof ModelLimitError || error instanceof ProcessRecordLimitError)) {
+          await markScribeWorkspaceReady(this.config.stateDir, session);
         }
+        throw error;
       }
-      if (result.code !== 0) throw new Error(`Agent process exited with status ${result.code}`);
-      return JSON.parse(result.stdout);
     } finally {
       if (temporaryProfile) await rm(temporaryProfile, { recursive: true, force: true });
     }

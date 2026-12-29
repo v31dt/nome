@@ -4,7 +4,7 @@ import { access, mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Config, Repository } from './config.ts';
 import { slug } from './config.ts';
-import { ModelLimitError, type Runner } from './agents.ts';
+import { ModelLimitError, ProcessRecordLimitError, type Runner } from './agents.ts';
 import { dependencyCache, npmInputs, pruneDependencyCache } from './npm-setup.ts';
 import { pruneScribeSessions, releaseScribeAttempt, retireScribeSession, savedSession, scribeWorkspaceMarker } from './scribe-session.ts';
 import { checked } from './process.ts';
@@ -409,7 +409,8 @@ export class Workflow {
               signal.throwIfAborted();
             } catch (error) {
               const stopped = signal.reason === 'pause';
-              if (!stopped && (signal.aborted || !(error instanceof ModelLimitError))) throw error;
+              const checkpointable = error instanceof ModelLimitError || error instanceof ProcessRecordLimitError;
+              if (!stopped && (signal.aborted || !checkpointable)) throw error;
               const reason = stopped ? 'Stopped.' : `Scribe: ${error.message}`;
               const fromCheckpoint = `${reason} Resume from the last saved revision.`;
               const ready = await access(scribeWorkspaceMarker(this.config.stateDir, session)).then(() => true, () => false);

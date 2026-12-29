@@ -415,7 +415,7 @@ async function validatePendingForApproval(ctx: ExtensionContext, pending: Pendin
 }
 
 async function openProject(registry: ExtensionContext["modelRegistry"], project: SessionProject, stateDir: string, holder: Omit<Controller, "api">) {
-  const [{ Workflow }, { PodmanRunner, ModelLimitError, modelLimitExitCode, redactDiagnostic }, { run }] = await Promise.all(["workflow", "agents", "process"].map(name =>
+  const [{ Workflow }, { PodmanRunner, ModelLimitError, modelLimitExitCode, ProcessRecordLimitError, outputLimitExitCode, redactDiagnostic }, { run }] = await Promise.all(["workflow", "agents", "process"].map(name =>
     import(pathToFileURL(join(nome, "src", name + ".ts")).href)));
   const repo = {
     id: "project", path: project.repository, target: privateBranch(project),
@@ -483,6 +483,7 @@ async function openProject(registry: ExtensionContext["modelRegistry"], project:
       });
       const diagnostic = redactDiagnostic(result.stderr.trim(), [auth.apiKey]);
       if (result.code === modelLimitExitCode) throw new ModelLimitError(diagnostic);
+      if (result.code === outputLimitExitCode) throw new ProcessRecordLimitError(diagnostic || undefined);
       if (result.code !== 0) throw new Error(diagnostic || "Scribe exited with code " + result.code);
       return JSON.parse(result.stdout);
     },

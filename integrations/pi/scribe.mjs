@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { markScribeWorkspaceReady, openScribeSession } from '../../src/scribe-session.ts';
 import { checked, run } from '../../src/process.ts';
-import { container, instructions, ModelLimitError, parsePi, PodmanRunner, redactDiagnostic } from '../../src/agents.ts';
+import { container, instructions, createPiParser, ModelLimitError, ProcessRecordLimitError, PodmanRunner, redactDiagnostic } from '../../src/agents.ts';
 
 import { commandActivity } from './activity.mjs';
 
@@ -91,9 +91,7 @@ export async function runScribe({ config, request, directory, api, compat, setup
     const activeCommands = new Map();
     let firstCheck = true;
     const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
-    const onStdoutLine = line => {
-      let event;
-      try { event = JSON.parse(line); } catch { return; }
+    const pi = createPiParser([key], event => {
       if (event.type === 'message_end' && event.message?.role === 'assistant' &&
           typeof event.message.errorMessage === 'string' && event.message.errorMessage.trim()) {
         report('Scribe model reported an error', {
@@ -129,7 +127,7 @@ export async function runScribe({ config, request, directory, api, compat, setup
         report(current ? 'Current action: ' + current : 'Last action: ' + action + ' (' + result + ')',
           { exitCode, toolError });
       }
-    };
+    });
     const extension = fileURLToPath(new URL('./shell.mjs', import.meta.url));
     const tooling = prepared
       ? 'Locked dependencies are installed. Run failing checks directly in the offline shell. Do not reinstall packages. Report any remaining failures.\nApproved checks: ' + JSON.stringify(setup.checks)
@@ -141,12 +139,12 @@ export async function runScribe({ config, request, directory, api, compat, setup
     const result = await run(['pi', '--mode', 'json', ...sessionArgs, '--no-builtin-tools', '--tools', 'workspace_shell',
       '--no-extensions', '-e', extension, '--no-mcp', '--no-skills', '--no-context-files', '--no-prompt-templates',
       '--no-approve', '--provider', agent.provider, '--model', agent.model, '--thinking', thinking], {
-      cwd: conversation?.cwd ?? client, signal, timeout: scribeTimeoutMs, onStdoutLine, input: [instructions.implement, tooling, continuity, request.prompt].join('\n\n'),
+      cwd: conversation?.cwd ?? client, signal, timeout: scribeTimeoutMs, streamStdout: pi.streamStdout, input: [instructions.implement, tooling, continuity, request.prompt].join('\n\n'),
       env: { PATH, HOME: client, PI_CODING_AGENT_DIR: client, PI_OFFLINE: '1', XDG_RUNTIME_DIR,
         NOME_CONTAINER: name, NOME_PODMAN_HOME: HOME, NOME_TRACE: trace, NOME_SCRIBE_API_KEY: key },
     });
     stage = 'Reading Scribe result';
-    const answer = parsePi(result.stdout, result.code, result.stderr, [key]);
+    const answer = pi.finish(result.code, result.stderr);
     if (typeof answer?.summary !== 'string') throw new Error('Missing Scribe summary');
     let commands = '';
     for await (const line of createInterface({ input: createReadStream(trace), crlfDelay: Infinity })) {
@@ -162,7 +160,7 @@ export async function runScribe({ config, request, directory, api, compat, setup
     const reason = error instanceof Error ? error.message : String(error);
     const safeReason = redactDiagnostic(reason, [key]);
     report(stage, { outcome, reason: safeReason });
-    if (error instanceof ModelLimitError) throw error;
+    if (error instanceof ModelLimitError || error instanceof ProcessRecordLimitError) throw error;
     throw new Error(stage + ': ' + safeReason);
   } finally {
     let workspaceReady = false;

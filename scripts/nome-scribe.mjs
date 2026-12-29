@@ -2,7 +2,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const agents = resolve(process.argv[2]);
-const { ModelLimitError, modelLimitExitCode } = await import(pathToFileURL(agents).href);
+const { ModelLimitError, modelLimitExitCode, ProcessRecordLimitError, outputLimitExitCode } = await import(pathToFileURL(agents).href);
 const { runScribe } = await import(pathToFileURL(resolve(dirname(agents), '../integrations/pi/scribe.mjs')).href);
 const signal = new AbortController();
 process.once('SIGTERM', () => signal.abort());
@@ -14,5 +14,6 @@ try {
   process.stdout.write(JSON.stringify(result));
 } catch (error) {
   process.stderr.write((error instanceof Error ? error.message : "Scribe failed") + "\n");
-  process.exitCode = ModelLimitError && error instanceof ModelLimitError ? modelLimitExitCode : 1;
+  process.exitCode = error instanceof ModelLimitError ? modelLimitExitCode
+    : error instanceof ProcessRecordLimitError ? outputLimitExitCode : 1;
 }

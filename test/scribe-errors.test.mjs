@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { run } from '../src/process.ts';
+import { outputLimitExitCode } from '../src/agents.ts';
+import { scribeWorkspaceMarker } from '../src/scribe-session.ts';
 import { runScribe } from '../integrations/pi/scribe.mjs';
 
 // Model/process fixtures only: no provider request or container is started.
@@ -45,4 +49,26 @@ console.log(JSON.stringify({ type: 'agent_settled', aborted: false }));
   const rows = events.trim().split('\n').map(JSON.parse);
   assert.ok(rows.some(row => row.stopReason === 'error' && /Provider rejected model/.test(row.reason)));
   assert.doesNotMatch(events, /fixture-provider-secret|private-token|Do not retain this prompt/);
+
+  await t.test('worker distinguishes an oversized event and confirms workspace cleanup', async () => {
+    await writeFile(join(bin, 'pi'), `#!${process.execPath}
+process.stdout.write(JSON.stringify({ type: 'tool_execution_end', result: 'x'.repeat(9 * 1024 * 1024) }));
+`, { mode: 0o700 });
+    const request = { change: 'fixture', prompt: 'Implement',
+      session: { scope: 'fixture', attempt: '00000000-0000-0000-0000-000000000075' } };
+    const worker = fileURLToPath(new URL('../scripts/nome-scribe.mjs', import.meta.url));
+    const agents = fileURLToPath(new URL('../src/agents.ts', import.meta.url));
+    const result = await run([process.execPath, worker, agents], { input: JSON.stringify({ config, directory: work, request }) });
+    assert.equal(result.code, outputLimitExitCode);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /individual event was too large/);
+    await readFile(scribeWorkspaceMarker(root, request.session));
+
+    await writeFile(join(bin, 'podman'), '#!/bin/sh\n[ "$1" != rm ]\n', { mode: 0o700 });
+    request.session.attempt = '00000000-0000-0000-0000-000000000076';
+    const unsafe = await run([process.execPath, worker, agents], { input: JSON.stringify({ config, directory: work, request }) });
+    assert.equal(unsafe.code, 1);
+    assert.match(unsafe.stderr, /Could not remove the Scribe container/);
+    await assert.rejects(readFile(scribeWorkspaceMarker(root, request.session)), { code: 'ENOENT' });
+  });
 });

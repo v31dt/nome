@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promis
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { ModelLimitError, parsePi, PodmanRunner } from '../src/agents.ts';
+import { ModelLimitError, parsePi, PodmanRunner, ProcessRecordLimitError } from '../src/agents.ts';
 import type { Runner } from '../src/agents.ts';
 import type { Config, Repository } from '../src/config.ts';
 import { loadConfig } from '../src/config.ts';
@@ -379,6 +379,38 @@ test('Stop saves partial source and resume starts from that revision', async t =
   await waitFor(workflow, one, id, 'approval');
 });
 
+test('An oversized Pi event saves safe edits and waits for explicit resume', async t => {
+  const { config, one } = await fixture(t);
+  let attempts = 0;
+  const workflow = new Workflow(config, {
+    async agent(request, dir) {
+      if (request.phase === 'discuss') return blueprint;
+      if (request.phase === 'review') return { verdict: 'pass', findings: 'Verified' };
+      if (++attempts === 1) {
+        await writeFile(join(dir, 'hello.txt'), 'partial\n');
+        await markScribeWorkspaceReady(config.stateDir, request.session!);
+        throw new ProcessRecordLimitError();
+      }
+      assert.equal(await readFile(join(dir, 'hello.txt'), 'utf8'), 'partial\n');
+      return { summary: 'Finished', completed: [1] };
+    },
+    async checks() { assert.equal(attempts, 2); return passing; },
+  });
+  await workflow.init();
+  t.after(() => workflow.shutdown());
+  const id = 'update-message';
+  await workflow.action(one, { type: 'create', id, message: 'Update it' });
+  const draft = await waitFor(workflow, one, id, 'draft');
+  await workflow.action(one, { type: 'approve', id, expected: draft.oid });
+  const paused = await waitFor(workflow, one, id, 'paused');
+  assert.equal(attempts, 1);
+  assert.equal(paused.state.partialWork, true);
+  assert.match(paused.state.error!, /individual event was too large.*Partial edits saved/);
+  assert.match((await workflow.detail(one, id)).artifacts['tasks.md'], /\[ \]/);
+  await workflow.action(one, { type: 'resume', id, expected: paused.oid });
+  await waitFor(workflow, one, id, 'approval');
+});
+
 test('Scribe keeps the previous revision when a limit leaves an unsafe or unconfirmed workspace', async t => {
   for (const ready of [true, false]) {
     await t.test(ready ? 'protected files changed' : 'workspace not confirmed', async t => {
@@ -391,7 +423,7 @@ test('Scribe keeps the previous revision when a limit leaves an unsafe or unconf
             await writeFile(join(dir, 'openspec', 'changes', request.change, 'tasks.md'), 'invalid\n');
             await markScribeWorkspaceReady(config.stateDir, request.session!);
           }
-          throw new ModelLimitError();
+          throw ready ? new ModelLimitError() : new ProcessRecordLimitError();
         },
         async checks() { assert.fail('Paused attempts must not run checks'); },
       };
